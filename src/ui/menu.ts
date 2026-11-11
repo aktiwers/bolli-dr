@@ -6,6 +6,7 @@
 
 import { h, setClass, setShown, setText } from '../core/dom.js';
 import { KEY, KeyHandler } from '../core/keys.js';
+import { oldEngine } from '../core/platform.js';
 
 export interface MenuItem {
     id: string;
@@ -39,7 +40,8 @@ export class Menu implements KeyHandler {
                 private logoEntries: () => LogoEntry[]) {
         this.el = h('div', 'bd-menu');
         this.logo = h('img', 'bd-menu-logo') as HTMLImageElement;
-        this.logo.src = 'logo.webp';
+        // (a PNG copy on webOS TV 1.x-2.x's old engine, which decodes no WebP)
+        this.logo.src = oldEngine() ? 'logo.png' : 'logo.webp';
         this.el.appendChild(this.logo);
         this.drop = h('div', 'bd-menu-drop');
         this.el.appendChild(this.drop);

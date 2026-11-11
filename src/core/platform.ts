@@ -14,11 +14,25 @@ export interface AndroidShell {
     canListen(): boolean;
     /** True when the TV runs at this refresh rate, or switches to it (only
      * when Google TV is set to always match the content's rate: the switch
-     * blanks the screen a moment) */
+     * blanks the screen a moment); 0: the TV's own rate again (shells built
+     * before it: false) */
     preferFrameRate(hz: number): boolean;
     /** The display's maximum height in lines (its largest mode: 1080 on an
-     * HD Chromecast); missing in older builds of the Android app */
-    screenHeight?(): number;
+     * HD Chromecast) */
+    screenHeight(): number;
+    /** Whether a decoder here plays this video codec (avc1, vp9, av01) at
+     * this size and frame rate (0: any); AV1 only in hardware. Missing in
+     * shells built before it */
+    decodes?(codec: string, width: number, height: number, fps: number): boolean;
+    /** The device's maker, model and Android version. Missing in shells
+     * built before it */
+    device?(): string;
+}
+
+/** webOS TV 1.x-2.x's old engine: old-engine.js (beside index.html) stood in for what it lacks and marked it (never
+ * where the engine names its Chrome: webOS 3 and later, Android; nor without a page: the tests) */
+export function oldEngine(): boolean {
+    return typeof window !== 'undefined' && !!(window as unknown as { bolliOldEngine?: boolean }).bolliOldEngine;
 }
 
 /** The Android app around the page, or null (webOS, a browser) */

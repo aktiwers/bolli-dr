@@ -17,8 +17,8 @@ fun versionCodeOf(version: String): Int {
     return parts[0] * 1000000 + parts[1] * 1000 + parts[2]
 }
 
-/** A Java string literal for BuildConfig */
-fun quoted(s: String): String = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+/** A Java string literal for BuildConfig ("null": none) */
+fun quoted(s: String?): String = if (s == null) "null" else "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 android {
     namespace = "org.bolli.dr"
@@ -33,8 +33,8 @@ android {
         versionCode = versionCodeOf(appVersion)
         manifestPlaceholders["label"] = info["title"] as String
         // The web view's own user agent
-        buildConfigField("String", "USER_AGENT", "null")
-        // Søg's microphone: Danish
+        buildConfigField("String", "USER_AGENT", quoted(null))
+        // Søg's voice key: Danish
         buildConfigField("String", "SPEECH_LANGUAGE", quoted("da-DK"))
         buildConfigField("String", "SPEECH_PROMPT", quoted("Sig, hvad du søger efter"))
     }

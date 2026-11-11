@@ -39,6 +39,15 @@ export function postJson<T>(url: string, body: unknown, headers?: { [name: strin
     return send('POST', url, JSON.stringify(body), all).then(function (text) { return parse<T>(text, url); });
 }
 
+/** POST JSON, the reply as text (for reading a part of a big reply without parsing it all) */
+export function postText(url: string, body: unknown, headers?: { [name: string]: string }): Promise<string> {
+    var all: { [name: string]: string } = { 'Content-Type': 'application/json' };
+    for (var name in headers) {
+        all[name] = headers[name];
+    }
+    return send('POST', url, JSON.stringify(body), all);
+}
+
 /** PUT or DELETE without a body; the reply body is ignored */
 export function sendRequest(method: string, url: string, headers?: { [name: string]: string }): Promise<void> {
     return send(method, url, null, headers).then(function () {
@@ -66,6 +75,10 @@ function parse<T>(text: string, url: string): T {
     }
 }
 
+/** An HttpError's message when a request got no answer at all (refused, no route, a certificate not accepted); one that
+ * ran out of time says 'timeout' */
+export var NO_ANSWER = 'network error';
+
 function send(method: string, url: string, body: string | null, headers?: { [name: string]: string }, timeoutMs?: number): Promise<string> {
     return new Promise<string>(function (resolve, reject) {
         var xhr = new XMLHttpRequest();
@@ -82,7 +95,7 @@ function send(method: string, url: string, body: string | null, headers?: { [nam
             }
         };
         xhr.onerror = function () {
-            reject({ status: 0, url: url, message: 'network error', body: '' } as HttpError);
+            reject({ status: 0, url: url, message: NO_ANSWER, body: '' } as HttpError);
         };
         xhr.ontimeout = function () {
             reject({ status: 0, url: url, message: 'timeout', body: '' } as HttpError);

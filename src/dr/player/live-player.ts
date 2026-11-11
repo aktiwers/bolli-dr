@@ -15,7 +15,7 @@ import { progress } from '../../core/time.js';
 import { toast } from '../../ui/toast.js';
 import { Access, accessFor, accessGroup, chosenLast, qualityHeight, subtitleGroup, Subtitles, subtitlesFor, wishAccess,
     wishedAccess, wishedSubtitles, wishSubtitles } from './choices.js';
-import { bestStream } from '../../player/hls.js';
+import { bestStream, streamAddress } from '../../player/hls.js';
 import { MenuEntry, PlayerMenu } from '../../player/menu.js';
 import { PlayerOsd } from '../../player/osd.js';
 import { placeVideo, Rect, releaseVideo, unloadVideo, watchStill } from '../../player/video.js';
@@ -350,7 +350,8 @@ export class LivePlayer implements KeyHandler {
         this.frameRate = frameRate || 0;
         this.osd.setQuality(0, 0);
         var video = this.video;
-        video.src = url;
+        // (webOS TV 1.x-2.x's old engine: over http where the stream's domain answers only so)
+        video.src = streamAddress(url);
         video.load();
         video.play();
     }

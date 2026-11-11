@@ -121,8 +121,9 @@ html, body { margin: 0; width: 1280px; height: 720px; overflow: hidden; backgrou
                     background: rgba(255, 255, 255, .35); overflow: hidden; }
 .bd-tile-progress-fill { height: 4px; background: #fff; }
 /* "Se alle" at the end of a row */
-.bd-tile-more { position: absolute; left: 0; top: 0; right: 0; bottom: 0; display: flex; flex-direction: column;
-                justify-content: center; align-items: center; background: rgba(0, 0, 0, .6); text-align: center; }
+.bd-tile-more { position: absolute; left: 0; top: 0; right: 0; bottom: 0; display: -webkit-flex; display: flex; -webkit-flex-direction: column;
+                flex-direction: column; -webkit-justify-content: center; justify-content: center; -webkit-align-items: center; align-items: center;
+                background: rgba(0, 0, 0, .6); text-align: center; }
 .bd-tile-more-title { font-size: 21px; font-weight: 700; }
 .bd-tile-more-count { font-size: 15px; font-weight: 600; color: rgba(255, 255, 255, .7); margin-top: 4px; }
 .bd-tile-text { display: inline-block; padding: 0 22px; height: 44px; line-height: 44px; border-radius: 22px; font-size: 17px; font-weight: 600;

@@ -1,6 +1,6 @@
 {
     "id": "org.bolli.dr",
-    "version": "0.9.81",
+    "version": "0.9.84",
     "vendor": "bolli",
     "type": "web",
     "main": "index.html",
@@ -8,6 +8,5 @@
     "icon": "icon-bolli-80.png",
     "largeIcon": "icon-bolli-130.png",
     "iconColor": "#0d0d12",
-    "resolution": "1920x1080",
     "disableBackHistoryAPI": true
 }

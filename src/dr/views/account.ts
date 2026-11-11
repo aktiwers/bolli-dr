@@ -7,6 +7,8 @@
 import { DeviceCode, isLoggedIn, LoginFailure, loadProfileName, profileName, startLogin, waitForLogin } from '../api/auth.js';
 import { h, setClass, setShown, setText } from '../../core/dom.js';
 import { KEY } from '../../core/keys.js';
+import { isOnline } from '../../core/network.js';
+import { oldEngine } from '../../core/platform.js';
 import { clock } from '../../core/time.js';
 import { View } from '../../core/view.js';
 import { drawQr } from '../../ui/qr.js';
@@ -143,7 +145,9 @@ export class AccountView implements View {
                 self.showCode(code);
             }
         }, function () {
-            self.fail('Kunne ikke hente en kode. Tjek netværket.');
+            // (webOS TV 1.x-2.x's old engine connects with TLS 1.0 only, which DR's login refuses: online, no code can come there)
+            self.fail(oldEngine() && isOnline() ? 'Dette tv (webOS 1-2) kan ikke logge ind: DR\'s login kræver en nyere sikker forbindelse, end '
+                + 'tv\'et har. Live-tv virker uden login.' : 'Kunne ikke hente en kode. Tjek netværket.');
         });
     }
 

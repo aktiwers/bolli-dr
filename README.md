@@ -30,6 +30,8 @@ En ny version installeres samme vej, oven i den gamle; login og indstillinger bl
 
 Til LG-tv med webOS Homebrew Channel (rootet eller i udviklertilstand).
 
+Appen er lavet til webOS 3 og nyere. På de ældste LG-tv (webOS 1-2, fra 2014-2015) åbner den, men man kan ikke logge ind, så der er kun live-tv og oversigterne: de tv kan ikke oprette den sikre forbindelse, som DR's login kræver. Det er kun afprøvet i LG's emulator.
+
 Nemmest er at tilføje mit Homebrew-repository. Så ligger Bolli DR i Homebrew Channels liste, og nye versioner kommer der som opdateringer:
 
 1. Åbn Homebrew Channel, og gå til Settings (tandhjulet).

@@ -4,6 +4,7 @@
 
 import { px } from '../../core/dom.js';
 import { getJson } from '../../core/http.js';
+import { oldEngine } from '../../core/platform.js';
 import { cached } from './cache.js';
 import { clockFromLocalIso, utcDate } from '../../core/time.js';
 
@@ -78,6 +79,9 @@ function usable(url: string | undefined): string {
     return url && url !== 'na' ? url : '';
 }
 
+/** The format of tile pictures: lossy WebP, or JPEG on webOS TV 1.x-2.x's old engine, which decodes no WebP */
+var TILE_FORMAT = oldEngine() ? 'jpg' : 'webp';
+
 /**
  * An image-service URL at a given size. DR's own URLs ask for lossless PNG at
  * up to 3200 px; tiles get lossy WebP at exactly the drawn size. Logos keep
@@ -87,7 +91,7 @@ export function imageUrl(url: string | undefined, width: number, height: number,
     if (!url || url.indexOf('/ResizeImage/') === -1) {
         return url || '';
     }
-    var f = format || 'webp';
+    var f = format || TILE_FORMAT;
     var out = setParam(url, 'Format', "'" + f + "'");
     out = setParam(out, 'Quality', f === 'png' ? '85' : '75');
     out = setParam(out, 'Width', String(width));

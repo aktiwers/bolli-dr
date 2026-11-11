@@ -5,7 +5,8 @@
 // that quality from the first frame (live, DR's live archive). The on-demand
 // engine (vod-engine.ts) parses the same masters.
 
-import { getText } from '../core/http.js';
+import { getText, HttpError, NO_ANSWER } from '../core/http.js';
+import { oldEngine } from '../core/platform.js';
 
 export interface Variant {
     url: string;
@@ -103,17 +104,54 @@ var masters: { [masterUrl: string]: Variant[] } = {};
 var masterCount = 0;
 var MASTERS_MAX = 16;
 
+/** webOS TV 1.x-2.x's old engine alone: the stream hosts' domains that answer over http but not over https there (its
+ * root certificates, of 2014, do not know the issuer of their certificates). Learned from the masters (fetchMaster;
+ * the channels' are fetched ahead at the start), so a stream played without one is known by its domain */
+var plainDomains: { [domain: string]: boolean } = {};
+
+/** The domain of an address's host (its last two names) */
+function domainOf(url: string): string {
+    return ((/^https?:\/\/([^\/:]+)/.exec(url) || [])[1] || '').split('.').slice(-2).join('.');
+}
+
+/** An https address over http */
+function plain(url: string): string {
+    return 'http://' + url.slice(8);
+}
+
+/** A stream's address as this TV reaches it: over http where its domain answers only so (webOS TV 1.x-2.x's old
+ * engine; everywhere else as it is) */
+export function streamAddress(url: string): string {
+    return oldEngine() && url.indexOf('https://') === 0 && plainDomains[domainOf(url)] ? plain(url) : url;
+}
+
+/** A master playlist's text. On webOS TV 1.x-2.x's old engine alone, a master that gets no answer over https (at
+ * once: not a timeout) is asked for over http; when that answers, its domain's streams are asked for and played over
+ * http from then on (streamAddress) */
+function fetchMaster(url: string): Promise<string> {
+    var at = streamAddress(url);
+    return getText(at, 3000).then(null, function (e: HttpError) {
+        if (!oldEngine() || e.message !== NO_ANSWER || at.indexOf('https://') !== 0) {
+            throw e;
+        }
+        return getText(plain(at), 3000).then(function (text) {
+            plainDomains[domainOf(at)] = true;
+            return text;
+        });
+    });
+}
+
 /** A master's variants (fetched once; null when it could not be read, asked again next time) */
 export function loadVariants(masterUrl: string): Promise<Variant[] | null> {
     if (masters[masterUrl]) {
         return Promise.resolve(masters[masterUrl]);
     }
-    return getText(masterUrl, 3000).then(function (text) {
+    return fetchMaster(masterUrl).then(function (text) {
         if (++masterCount > MASTERS_MAX) {
             masters = {};
             masterCount = 1;
         }
-        masters[masterUrl] = parseMaster(text, masterUrl).variants;
+        masters[masterUrl] = parseMaster(text, streamAddress(masterUrl)).variants;
         return masters[masterUrl];
     }, function () {
         return null;
