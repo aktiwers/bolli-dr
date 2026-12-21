@@ -4,12 +4,13 @@
 // move as one layer. The focused item's detail page is fetched in the
 // background once focus rests on it, so opening it is usually instant.
 
-import { isLoggedIn, profileName } from '../api/auth.js';
-import { getPage, Item, Page, prefetchSoon, Row, sameIds } from '../api/catalog.js';
+import { asProfile, profileInUse, profileName } from '../api/auth.js';
+import { backend } from '../api/backend.js';
+import { getPage, Item, Page, prefetchSoon, Row, sameItems, UserList } from '../api/catalog.js';
 import { h, LAYOUT_HEIGHT, setClass, setShown, setText, translate, whenLoaded } from '../../core/dom.js';
 import { KEY } from '../../core/keys.js';
 import { load as loadKept, save as saveKept } from '../../core/store.js';
-import { holdKey, ListChange, listKey, removeKey } from '../ui/actions.js';
+import { holdKey, ListChange, listKey, openPage, removeKey } from '../ui/actions.js';
 import { View } from '../../core/view.js';
 import { RowView } from '../ui/row.js';
 import { rowPitch, theme } from '../ui/theme.js';
@@ -41,18 +42,23 @@ var KEEP_MS = 3000;
 /** Refetched tiles go in this long after the page is hidden, so the screen in front draws first */
 var HIDDEN_PUT_MS = 1000;
 
-/** A page stored for the next start: DR's page, each row's tiles (null: not loaded) and the profile it belongs to */
+/** A page stored for the next start: DR's page, each row's tiles (null: not loaded), and whose it is: the profile
+ * and the backend it came from (the other one's titles have other ids) */
 interface Kept {
     who: string;
     page: Page;
     items: Array<Item[] | null>;
 }
 
-function who(): string {
-    return isLoggedIn() ? profileName() || '-' : '';
+/** Whose a kept page is: the profile's by its id (two accounts on the device may have profiles of one name), also
+ * a children's profile whose tokens could not be made (its page is never a viewer's without a login); byName: as a
+ * build that knew one account named it (such a page is still the viewer's own) */
+function who(byName?: boolean): string {
+    return backend.name + '/' + (asProfile() ? (byName ? profileName() : profileInUse()) || '-' : '');
 }
 
-/** For each row of page that came without tiles: the tiles the same list had at the last start (and its size) */
+/** For each row of page that came without tiles: the tiles the same list had at the last start (and its size, and
+ * whether DR had a further page of it: its "Se alle" tile) */
 function keptFor(page: Page, kept: Kept): Array<Item[] | null> {
     return page.rows.map(function (row) {
         if (row.items.length) {
@@ -62,6 +68,9 @@ function keptFor(page: Page, kept: Kept): Array<Item[] | null> {
             var had = kept.page.rows[j];
             if (had.id === row.id && had.kind === row.kind && kept.items[j]) {
                 row.size = row.size || had.size;
+                if (row.more === undefined) {
+                    row.more = had.more;
+                }
                 return kept.items[j];
             }
         }
@@ -90,6 +99,8 @@ class Hero implements Strip {
     private pending = '';
     /** The next image, fetched ahead (null until the current one is shown) */
     private ahead: HTMLImageElement | null = null;
+    /** DR's label over the title (empty: not drawn) */
+    private badge: HTMLElement;
     private title: HTMLElement;
     private sub: HTMLElement;
     private text: HTMLElement;
@@ -116,12 +127,14 @@ class Hero implements Strip {
             this.layers.push(img);
         }
         var info = h('div', 'bd-hero-info');
+        this.badge = h('div', 'bd-hero-badge');
         this.title = h('div', 'bd-hero-title');
         this.sub = h('div', 'bd-hero-sub');
         this.text = h('div', 'bd-hero-text');
         this.button = h('div', 'bd-button', 'Afspil');
         this.dotBox = h('div', 'bd-hero-dots');
         this.makeDots();
+        info.appendChild(this.badge);
         info.appendChild(this.title);
         info.appendChild(this.sub);
         info.appendChild(this.text);
@@ -133,7 +146,7 @@ class Hero implements Strip {
 
     /** Fresh banners from DR replace the stored ones from the next move on */
     renew(items: Item[]): void {
-        this.renewed = items.length && !sameIds(items, this.items) ? items : null;
+        this.renewed = items.length && !sameItems(items, this.items) ? items : null;
     }
 
     get focused(): Item | null {
@@ -206,6 +219,7 @@ class Hero implements Strip {
         var item = this.items[this.index];
         this.ahead = null;
         this.showImage(this.imageAt(this.index));
+        setText(this.badge, item.badge || '');
         setText(this.title, item.title);
         setText(this.sub, item.subtitle);
         setText(this.text, item.description);
@@ -264,7 +278,7 @@ class Hero implements Strip {
                 return;
             }
             self.pending = '';
-            next.onload = null;
+            next.onload = next.onerror = null;
             // Commit the transparent start, then fade in on top
             void getComputedStyle(next).opacity;
             next.className = 'bd-hero-img bd-hero-img--front';
@@ -276,6 +290,13 @@ class Hero implements Strip {
             swap();
         } else {
             next.onload = swap;
+            // A picture that fails (asked once more: retryPictures) does not keep the banner from moving on: the
+            // next one is fetched ahead as after a swap, and the shown one stays
+            next.onerror = function () {
+                if (self.pending === src && !self.ahead) {
+                    self.fetchAhead();
+                }
+            };
             next.src = src;
         }
     }
@@ -294,6 +315,8 @@ class Hero implements Strip {
 
 export class PageView implements View {
     el: HTMLElement;
+    /** The page's heading, where it has one */
+    private title: HTMLElement | null = null;
     private content: HTMLElement;
     private fade: HTMLElement;
     private status = new LoadStatus();
@@ -308,8 +331,12 @@ export class PageView implements View {
     private loadWait = false;
     /** The page stored at the last start, until DR's page is drawn (drawn itself if DR's is not here by the window's load) */
     private lastStart: Kept | null = null;
+    /** When DR's page last failed while the stored page stands in for it (0: it did not): asked again as failed rows are */
+    private pageFailedAt = 0;
     /** -1 = hero, 0.. = rows */
     private focus = 0;
+    /** Where the page's top was at the last layout */
+    private top = 0;
     /** The row currently marked active */
     private activeRow = NONE;
     /** False while the menu has focus: nothing here is marked then */
@@ -324,11 +351,11 @@ export class PageView implements View {
     private aheadTimer = 0;
 
     /** keep: storage name; the page is saved under it so the next start draws it at once (Forside) */
-    constructor(private path: string, private open: (item: Item) => void, title?: string, private keep?: string) {
+    constructor(private path: string, private open: (item: Item, row?: Row) => void, title?: string, private keep?: string) {
         this.el = h('div', 'bd-page');
         setShown(this.el, false);
         if (title) {
-            this.el.appendChild(h('div', 'bd-page-title', title));
+            this.title = this.el.appendChild(h('div', 'bd-page-title', title)) as HTMLElement;
         }
         this.content = h('div', 'bd-page-content');
         // Shades rows that scroll up under the top edge
@@ -343,7 +370,7 @@ export class PageView implements View {
         // delays it by about 0.2 s, and webOS shows the app only after the first frame after it.
         this.load();
         var kept = keep ? loadKept<Kept>(keep) : null;
-        if (kept && kept.who === who() && kept.page && kept.page.rows && kept.items) {
+        if (kept && (kept.who === who() || kept.who === who(true)) && kept.page && kept.page.rows && kept.items) {
             this.lastStart = kept;
             if (document.readyState !== 'complete') {
                 var self = this;
@@ -377,7 +404,10 @@ export class PageView implements View {
         clearTimeout(this.keepTimer);
         clearTimeout(this.putTimer);
         this.status.stop();
-        this.hide();
+        // (not hide(): nothing is put in any more)
+        setShown(this.el, false);
+        this.shown = false;
+        this.syncHero();
     }
 
     retry(): boolean {
@@ -411,13 +441,13 @@ export class PageView implements View {
             case KEY.RIGHT:
                 var strip = this.strip(this.focus);
                 if (strip && strip.move(code === KEY.LEFT ? -1 : 1)) {
-                    prefetchSoon(strip.focused);
+                    prefetchSoon(strip.focused, this.focusedRow());
                 }
                 return true;
             case KEY.OK:
                 var item = this.focusedItem();
                 if (item) {
-                    this.open(item);
+                    this.open(item, this.focusedRow());
                 }
                 return true;
             case KEY.NUM_0:
@@ -425,22 +455,24 @@ export class PageView implements View {
                 return !!row && removeKey(row.focused, row.data);
             case KEY.LIST:
                 return listKey(this.focusedItem());
+            case KEY.BLUE:
             case KEY.HOLD:
-                var held = this.rows[this.focus];
-                return !!held && holdKey(held.focused, held.data, this.open);
+                // (the banner's title too: its page is in the panel as a row's tile's is)
+                var held = this.strip(this.focus);
+                return !!held && holdKey(held.focused, this.focusedRow() || null, openPage);
         }
         return false;
     }
 
     /** After watching: refetch "Se videre" and "Se igen" now (shown or not, so
      * they are ready when the page shows). Changed tiles are replaced in place
-     * and focus is kept, so nothing goes blank */
-    refreshPersonal(): void {
+     * and focus is kept, so nothing goes blank. only: just that list's rows */
+    refreshPersonal(only?: UserList): void {
         var shownAgain = false;
         for (var i = 0; i < this.rows.length; i++) {
             var row = this.rows[i];
             // Min liste stays as it is: watching does not change it
-            if (row.data.source !== 'user' || row.data.list === 'bookmarks') {
+            if (row.data.source !== 'user' || row.data.list === 'bookmarks' || only && row.data.list !== only) {
                 continue;
             }
             if (row.count) {
@@ -464,10 +496,15 @@ export class PageView implements View {
         var changed = false;
         for (var i = 0; i < this.rows.length; i++) {
             var row = this.rows[i];
-            if (row.data.list === change.list && (change.index < 0 ? row.remove(change.item.id) : row.insert(change.item, change.index))) {
+            if (row.data.list === change.list && (change.on ? change.index >= 0 && row.insert(change.item, change.index) : row.remove(change.item.id))) {
                 changed = true;
                 row.el.style.display = row.count ? '' : 'none';
             }
+        }
+        // What was watched changed: for it DR may offer another title on "Se videre" (a series' next episode), or
+        // the one it offered no more
+        if (change.list === 'watched') {
+            this.refreshPersonal('continue');
         }
         if (!changed) {
             return;
@@ -487,6 +524,7 @@ export class PageView implements View {
             if (self.dead) {
                 return;
             }
+            self.pageFailedAt = 0;
             if (self.page) {
                 self.freshen(page);
                 return;
@@ -495,11 +533,13 @@ export class PageView implements View {
             self.lastStart = null;
             self.fetchStale();
         }, function () {
-            // Nothing for a screen already closed or drawn; else the stored page if there is one, else an error with retry
-            if (self.dead || self.page) {
+            // Nothing for a screen already closed; the stored page drawn (now, or before DR's answer): DR's is asked
+            // again with the failed rows (retryRows); else an error with retry
+            if (self.dead) {
                 return;
             }
-            if (self.lastStart) {
+            if (self.page || self.lastStart) {
+                self.pageFailedAt = Date.now();
                 self.drawKept();
             } else {
                 self.status.fail('Kunne ikke hente siden.', function () { self.load(); });
@@ -531,6 +571,10 @@ export class PageView implements View {
             this.addRow(rows[i], kept && kept[i]);
         }
         this.content.style.top = this.hero ? '' : theme().metrics.menu + 'px';
+        // A banner lies over the page's heading: not drawn under it
+        if (this.title) {
+            this.title.style.display = this.hero ? 'none' : '';
+        }
         this.focus = this.firstFocus();
         this.update();
         this.keepSoon();
@@ -649,8 +693,17 @@ export class PageView implements View {
         saveKept(this.keep as string, kept);
     }
 
+    /** Where the focus is at the page's top: the banner (-1), else the first row that has (or may still get) tiles */
     private firstFocus(): number {
-        return this.hero ? -1 : 0;
+        if (this.hero) {
+            return -1;
+        }
+        for (var i = 0; i < this.rows.length; i++) {
+            if (!this.isEmpty(i)) {
+                return i;
+            }
+        }
+        return 0;
     }
 
     /** -1 is the banner */
@@ -661,6 +714,12 @@ export class PageView implements View {
     private focusedItem(): Item | null {
         var strip = this.strip(this.focus);
         return strip ? strip.focused : null;
+    }
+
+    /** The focused row's own (none on the banner) */
+    private focusedRow(): Row | undefined {
+        var row = this.rows[this.focus];
+        return row ? row.data : undefined;
     }
 
     /** Move to the next row that has (or may still get) items */
@@ -692,13 +751,23 @@ export class PageView implements View {
 
     private update(): void {
         this.moved = false;
+        var top = this.firstFocus();
+        // A focus at the page's top stays at its top when a row above it fills (a title put in "Min liste", "Se
+        // videre" back after watching): the page does not scroll away under a focus no key moved
+        if (top < this.focus && this.focus === this.top) {
+            this.focus = top;
+        }
+        this.top = top;
         this.markActive();
         // At the top the page rests; further down, the focused row's top lands
         // at the theme's scrollTop (below the content's own top) while the menu
-        // slides away
-        var offset = 0;
-        if (this.menuHidden()) {
-            var m = theme().metrics;
+        // slides away. Under a page's heading a first row with a heading of its own
+        // rests there too: right under it the two headings would touch
+        var m = theme().metrics;
+        var first = this.rows[top];
+        var rest = this.title && first && first.data.title ? -m.scrollTop : 0;
+        var offset = rest;
+        if (this.focus !== top) {
             offset = (this.hero ? m.hero.height : 0) - m.scrollTop;
             for (var j = 0; j < this.focus; j++) {
                 if (!this.isEmpty(j)) {
@@ -708,11 +777,15 @@ export class PageView implements View {
         }
         this.offset = offset;
         translate(this.content, 0, -offset);
+        if (this.title && !this.hero) {
+            // (it leaves as far as the rows that scroll up: they would lie over it)
+            translate(this.title, 0, rest - offset);
+        }
         setClass(this.fade, offset > 0 ? 'bd-page-fade bd-page-fade--on' : 'bd-page-fade');
         this.fill();
         // Not for a hidden page: the screen in front prefetches its own
         if (this.shown) {
-            prefetchSoon(this.focusedItem());
+            prefetchSoon(this.focusedItem(), this.focusedRow());
         }
         this.syncHero();
     }
@@ -834,8 +907,9 @@ export class PageView implements View {
             self.rowCame(row, true);
         }, function () {
             // Not fetched (a personal row DR did not answer for): out of the way
-            // until it is asked for again (retryRows)
-            if (!self.dead && !self.isEmpty(i)) {
+            // until it is asked for again (retryRows). By the row, not i: a page rebuilt meanwhile has other rows
+            var at = self.rows.indexOf(row);
+            if (!self.dead && at >= 0 && !self.isEmpty(at)) {
                 row.el.style.display = 'none';
                 self.relayout();
             }
@@ -845,6 +919,10 @@ export class PageView implements View {
     /** Rows that could not be fetched are asked for again, now and then */
     private retryRows(): void {
         var now = Date.now();
+        if (this.pageFailedAt && now - this.pageFailedAt > ROW_RETRY_MS) {
+            this.pageFailedAt = now;
+            this.load();
+        }
         for (var i = 0; i < this.rows.length; i++) {
             var row = this.rows[i];
             if (row.failedAt && now - row.failedAt > ROW_RETRY_MS) {

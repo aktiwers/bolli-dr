@@ -2,7 +2,8 @@
 // a code and a QR code to approve at dr.dk/aktiver with the user's DR
 // account; "Ny kode" is always offered. A code is requested and checked every
 // few seconds only while the page is shown; coming back within its 10 minutes
-// reuses it. Logging out is in the logo's list.
+// reuses it. Logging out is in the logo's list. "Tilføj konto" opens it while
+// logged in: another account logs in the same way, beside the one in use.
 
 import { DeviceCode, isLoggedIn, LoginFailure, loadProfileName, profileName, startLogin, waitForLogin } from '../api/auth.js';
 import { h, setClass, setShown, setText } from '../../core/dom.js';
@@ -37,8 +38,10 @@ export class AccountView implements View {
     private action: (() => void) | null = null;
     /** Shown with the next code when the last one stopped working */
     private note = '';
+    /** For another account beside the one in use (the code is shown while logged in) */
+    adding = false;
 
-    /** onChange: logged in or out */
+    /** onChange: logged in (with adding: another account came into use) */
     constructor(private onChange: () => void) {
         this.el = h('div', 'bd-screen');
         setShown(this.el, false);
@@ -101,7 +104,7 @@ export class AccountView implements View {
     }
 
     private render(): void {
-        if (isLoggedIn()) {
+        if (isLoggedIn() && !this.adding) {
             this.showAccount();
         } else {
             this.showLogin();
@@ -127,7 +130,7 @@ export class AccountView implements View {
     }
 
     private showLogin(): void {
-        setText(this.title, 'Log ind med din DR-konto');
+        setText(this.title, this.adding ? 'Tilføj en DR-konto' : 'Log ind med din DR-konto');
         this.setButton('', null);
         if (this.code && this.code.expiresAt - Date.now() > MIN_LEFT_MS) {
             this.showCode(this.code);
@@ -141,7 +144,7 @@ export class AccountView implements View {
         var self = this;
         startLogin().then(function (code) {
             self.code = code;
-            if (self.shown && !isLoggedIn()) {
+            if (self.shown && (self.adding || !isLoggedIn())) {
                 self.showCode(code);
             }
         }, function () {
@@ -153,7 +156,9 @@ export class AccountView implements View {
 
     private showCode(code: DeviceCode): void {
         var site = code.uri.replace(/^https?:\/\/(www\.)?/, '');
-        setText(this.text, 'Gå til ' + site + ' på din telefon eller computer, og skriv koden:');
+        // (dr.dk gives the code to the account logged in there)
+        setText(this.text, 'Gå til ' + site + ' på din telefon eller computer' + (this.adding ? ', log ind med den konto, du vil tilføje,' : '') +
+            ' og skriv koden:');
         setText(this.codeEl, code.userCode);
         collapse(this.codeBox, true);
         this.setStatus(this.note || 'Venter på, at du godkender …');
@@ -170,8 +175,16 @@ export class AccountView implements View {
         this.tickCountdown();
         this.clock = setInterval(function () { self.tickCountdown(); }, 1000) as unknown as number;
         var wait = ++this.wait;
-        waitForLogin(code, function () { return wait !== self.wait; }).then(function () {
+        waitForLogin(code, function () { return wait !== self.wait; }).then(function (changed) {
             self.code = null;
+            if (!changed) {
+                // The account in use approved the code: nothing changed, a new code for the one to add
+                self.note = 'Den konto er allerede logget ind her. Log ind på dr.dk med den konto, du vil tilføje.';
+                if (self.shown) {
+                    self.newCode();
+                }
+                return;
+            }
             self.onChange();
             if (self.shown) {
                 self.render();

@@ -2,28 +2,35 @@
 // encrypted segments) plays through Media Source (vod-engine.ts) at the quality
 // chosen in Indstillinger; otherwise DR's progressive MP4, or for a programme
 // still on air ("Se fra start") the channel's live archive, plays in the TV's
-// own player. Keys: OK pause/play, Left/Right seek, Up info bar (again: menu),
-// Down menu, Back stop. It resumes where the user stopped, reports the position
-// to DR ("Se videre"), draws DR's WebVTT subtitles itself, and at the end counts
-// down to the next episode (preloaded paused) or shows one of DR's suggestions.
+// own player. Keys: OK pause/play, Left/Right seek, Up info bar (again: on an
+// episode the season's episodes above it, OK plays one; else the menu), Down
+// menu, Back stop. It resumes where the user stopped, reports the position
+// to DR ("Se videre"), draws DR's WebVTT subtitles itself, offers to skip an
+// intro or recap (OK while its button shows), and counts down to the next
+// episode once the end credits begin (prepared meanwhile), else at the end
+// (preloaded paused), or shows one of DR's suggestions.
 
-import { getNext, getRelated, Item } from '../api/catalog.js';
+import { EpisodeSeason, getNext, getPage, getRelated, hasItem, Item, markWatched, Page, pageKept, seasonIn, staticRow } from '../api/catalog.js';
 import { imageUrl } from '../api/dr.js';
-import { getPlayback, Playback, reportPosition, Version, watchedPosition } from '../api/playback.js';
+import { refusal } from '../api/geo.js';
+import { getPlayback, Mark, mp4For, Playback, refusedFor, reportPosition, Version, watchedPosition } from '../api/playback.js';
 import { h, px, setSrc, setText, toggleClass } from '../../core/dom.js';
+import { HttpError } from '../../core/http.js';
 import { KEY, KeyHandler } from '../../core/keys.js';
 import { onNetwork } from '../../core/network.js';
 import { noteStall } from '../../core/perf.js';
 import { clock } from '../../core/time.js';
-import { toast } from '../../ui/toast.js';
-import { Access, accessFor, accessGroup, qualityHeight, subtitleGroup, Subtitles, subtitlesFor, wishAccess, wishedAccess,
-    wishedQuality, wishedSubtitles, wishSubtitles } from './choices.js';
+import { RowView } from '../ui/row.js';
+import { rowPitch } from '../ui/theme.js';
+import { Access, accessFor, accessGroup, qualityHeight, subtitleGroup, Subtitles, subtitlesFor, wishAccess,
+    wishedAccess, wishedQuality, wishedSubtitles, wishSubtitles } from './choices.js';
+import { play } from './play.js';
 import { PlayerMenu } from '../../player/menu.js';
-import { PlayerOsd } from '../../player/osd.js';
+import { PlayerOsd } from './osd.js';
 import { loadVtt, SubtitleTrack, SubtitleView } from '../../player/subtitles.js';
 import { bestStream } from '../../player/hls.js';
 import { placeVideo, releaseVideo, watchStill } from '../../player/video.js';
-import { prefetchStart, VodEngine } from '../../player/vod-engine.js';
+import { dropAhead, prefetchStart, REFUSED, VodEngine } from './vod-engine.js';
 
 var STEP_S = 10;
 /** Left/Right presses this close together add up (each step still seeks at once) */
@@ -31,9 +38,15 @@ var SEEK_MS = 600;
 /** Resume only from this position on, and not within the last minute */
 var RESUME_MIN_S = 30;
 var END_MARGIN_S = 60;
+/** The share of a title at its end where a stop counts as watched to the end (as DR's web player) */
+var END_SHARE = 0.05;
 var NEXT_COUNTDOWN_S = 10;
-/** After Back the title stays loaded and paused this long, so playing it again continues at once */
-var LEFT_MS = 60 * 1000;
+/** An intro's or recap's skip button shows this long from where the picture entered it, and all the while the bar
+ * shows (as DR's own player) */
+var SKIP_S = 10;
+/** After Back the title stays loaded and paused this long, so playing it again continues at once (a Back by
+ * mistake is put right within seconds; all the while the TV holds the page about 0.1 s every 5 s, see leave) */
+var LEFT_MS = 20 * 1000;
 /** How often the position is reported to DR while playing */
 var REPORT_MS = 30 * 1000;
 /** Seconds of frozen picture before reloading at that position (a slow seek
@@ -41,6 +54,8 @@ var REPORT_MS = 30 * 1000;
 var STALL_S = 10;
 /** Message for a title with no stream this player can play */
 var ONLY_DR = 'Denne titel kan kun ses i DR\'s egen app.';
+/** Message for a title the DR account locks with a PIN code */
+var LOCKED = 'Titlen er låst med PIN-kode på din DR-konto. Den kan Bolli DR ikke låse op.';
 
 /** An engine loaded paused on the shared video, ready to continue: the next episode during the end countdown
  * ('next'; the played title has ended, so the decoder is free), the title Back left ('left', for LEFT_MS), or one
@@ -63,17 +78,25 @@ export class VodPlayer implements KeyHandler {
     private nextImg: HTMLImageElement;
     private nextLabel: HTMLElement;
     private nextTitle: HTMLElement;
+    /** "Spring intro over": OK skips the intro or recap while it shows */
+    private skipButton: HTMLElement;
     private item: Item | null = null;
     private playback: Playback | null = null;
     /** The access service and subtitles in use (the user's wish where the title has it) */
     private access: Access = 'off';
+    /** The access service of the version in the video (a choice at a title's end is played from its next start) */
+    private loaded: Access = 'off';
     private subtitles: Subtitles = 'off';
     private track: SubtitleTrack | null = null;
     /** Loaded subtitle files by URL, so switching back loads nothing */
     private tracks: { [url: string]: SubtitleTrack } = {};
     /** What DR plays after this title, else the first of its suggestions */
     private next: Item | null = null;
+    /** Where the next episode starts, once its preparation at the credits has asked (s; -1: not known) */
+    private nextAt = -1;
     private suggestion: Item | null = null;
+    /** The title whose next episode and suggestion are asked for once its picture plays (null: asked, or none) */
+    private ahead: Item | null = null;
     /** The title has ended and the suggestion shows */
     private suggesting = false;
     private active = false;
@@ -110,12 +133,35 @@ export class VodPlayer implements KeyHandler {
     private leftTimer = 0;
     /** Media Source cannot play this title: DR's MP4 from now on */
     private mp4Only = false;
+    /** This title's 4K file did not play: its H.264 file for the rest of this start (a new one tries its 4K again) */
+    private hdOnly = false;
     /** Frame rate of the live archive's variant (the engine knows its own) */
     private frameRate = 0;
     /** Increases with every start and stop, so a late variant lookup for an earlier one is ignored */
     private startId = 0;
     /** Position of the last start (seconds), for an access switch before the picture runs */
     private startedAt = 0;
+    /** The playing version's intro, recap and credits (none for the live archive, which counts from elsewhere),
+     * and its end credits among them (null: DR has not said where they begin) */
+    private marks: Mark[] = [];
+    private credits: Mark | null = null;
+    /** The intro or recap the picture is in (null: none), where it entered it, and whether OK skipped it (not
+     * offered again while the jump out of it lands) */
+    private mark: Mark | null = null;
+    private markFrom = 0;
+    private skipped = false;
+    /** The mark whose skip button shows */
+    private skip: Mark | null = null;
+    /** The countdown at the credits began in this play: not again (once turned down, the end has its own) */
+    private creditsDone = false;
+    /** The playing episode's season (from the page it was picked on, else its own page, asked at the first Up; it
+     * lists the episode: kept for the next ones in it), and how far asking for it got: '' (not asked, or not had: the
+     * next Up asks again), asking, due (Up again meanwhile: the shelf opens once it is known), none (no season) */
+    private season: EpisodeSeason | null = null;
+    private seasonAsk: '' | 'asking' | 'due' | 'none' = '';
+    /** The season's episodes above the bar (built once a season, the playing one flagged), and whether it shows */
+    private shelf: RowView | null = null;
+    private shelfOpen = false;
 
     /** onBack: called on leaving with the pending position report (null: none);
      * onOpen: opens a title's own page */
@@ -139,7 +185,8 @@ export class VodPlayer implements KeyHandler {
         });
         // The bar stays while paused, while a seek is pending, at the end, on a problem and while the menu is open
         this.osd = new PlayerOsd(root, function () {
-            return self.video.paused || self.video.ended || self.seekTo >= 0 || self.nextIn > 0 || self.suggesting || !!self.problem || self.menu.open;
+            return self.video.paused || self.video.ended || self.seekTo >= 0 || self.nextIn > 0 || self.suggesting || !!self.problem || self.menu.open ||
+                self.shelfOpen;
         }, function () {
             self.raiseSubtitles(false);
         });
@@ -152,6 +199,8 @@ export class VodPlayer implements KeyHandler {
         this.nextCard.appendChild(this.nextLabel);
         this.nextCard.appendChild(this.nextTitle);
         root.appendChild(this.nextCard);
+        this.skipButton = h('div', 'player-skip');
+        root.appendChild(this.skipButton);
         // Shared element: react only while this player owns it
         video.addEventListener('timeupdate', function () {
             // (Not for the next episode preloaded paused at the end)
@@ -167,16 +216,23 @@ export class VodPlayer implements KeyHandler {
                 self.ended();
             }
         });
-        // The picture runs: the bar shows the key hints instead of "Henter …"
+        // The picture runs: the bar shows the key hints instead of "Henter …", and what comes after the title is
+        // asked for (not before: its requests and answers stay out of the start)
         video.addEventListener('playing', function () {
             if (self.active) {
                 self.showOsd();
+                var item = self.ahead;
+                if (item) {
+                    self.ahead = null;
+                    self.lookAhead(item);
+                }
             }
         });
-        // The TV's own player failed (the engines report their own failures)
+        // The TV's own player failed (the engines report their own failures); abroad DR's words replace the message
         video.addEventListener('error', function () {
             if (self.active && !self.engine && !self.held) {
                 self.fail('Programmet kan ikke afspilles lige nu', true);
+                self.ifAbroad();
             }
         });
     }
@@ -185,21 +241,31 @@ export class VodPlayer implements KeyHandler {
         return this.active;
     }
 
+    /** The title Back left is held: the shared video keeps its source, paused, and nothing is starting */
+    get rests(): boolean {
+        return !!this.held && this.held.kind === 'left';
+    }
+
     /** Plays item; from: start position (default: where the user stopped);
      * logo: for the info bar (a channel's, when started from live);
-     * again: a retry after a failure (starts exactly at from, no toast) */
+     * again: a retry after a failure (starts exactly at from) */
     play(item: Item, from?: number, logo?: string, again?: boolean): void {
         // Take over a held engine without reloading: the next episode preloaded during the countdown, or the title
         // Back left a moment ago (continued where it stood)
         var held = this.held;
         var left = !!held && held.kind === 'left' && held.item.id === item.id && from === undefined;
-        if (held && (left || held.kind === 'next' && held.item === item)) {
+        var taken = held && (left || held.kind === 'next' && held.item.id === item.id) ? held : null;
+        if (taken) {
             clearTimeout(this.leftTimer);
-            held.kind = 'taken';
-            from = left ? held.at : from;
+            // (where it was loaded: the user's positions are not asked again)
+            from = taken.at;
         }
-        // (Any other held engine is released)
-        this.stop(!!this.held && this.held.kind === 'taken');
+        // (Any other held engine is released. The finished title is not reported here: while the next episode is
+        // held the video plays that one, and the title's end went to DR as it ended)
+        this.stop(!!taken);
+        if (taken) {
+            taken.kind = 'taken';
+        }
         this.active = true;
         var id = ++this.playId;
         this.item = item;
@@ -208,14 +274,27 @@ export class VodPlayer implements KeyHandler {
         this.logo = logo || '';
         this.retryable = false;
         this.mp4Only = false;
+        // (a title Back left continues on the file it played)
+        this.hdOnly = left && this.hdOnly;
         this.next = null;
+        this.nextAt = -1;
         this.suggestion = null;
+        this.ahead = null;
         this.track = null;
         this.tracks = {};
         this.problem = '';
         this.lastReport = null;
+        this.marks = [];
+        this.credits = null;
+        this.creditsDone = false;
         this.osd.setMessage('');
-        this.osd.setHead(logo || '', item.subtitle);
+        // (the season of the episode before, when this one is in it: its line and shelf without asking)
+        if (this.season && !hasItem(this.season.episodes, item.id)) {
+            this.dropShelf();
+            this.season = null;
+        }
+        this.seasonAsk = '';
+        this.osd.setHead(logo || '', this.where(item));
         this.osd.setTitle(item.title);
         this.osd.setMarker(-1);
         placeVideo(this.video, null);
@@ -233,21 +312,33 @@ export class VodPlayer implements KeyHandler {
                 return;
             }
             var start = again || left ? got[1] : startFrom(got[1], item);
-            if (start && !again && !left) {
-                toast('Fortsætter fra ' + clock(start) + '. Start forfra findes i menuen (ned).');
-            }
             self.access = accessFor(wishedAccess(), accessOptions(playback));
             self.start(start);
             self.reported = -1;
             clearInterval(self.reportTimer);
             self.reportTimer = setInterval(function () { self.report(); }, REPORT_MS) as unknown as number;
             self.showSubtitles(subtitlesFor(wishedSubtitles(), self.subtitleOptions()));
-            self.lookAhead(item);
-        }, function () {
+            self.ahead = item;
+            // (its page kept: its season at no cost, for the line)
+            if (pageKept(item.path)) {
+                self.askSeason(item);
+            }
+        }, function (e: HttpError) {
             if (self.active && self.playId === id) {
-                self.fail('Kunne ikke hente programmet', true);
+                var why = refusedFor(e);
+                self.fail(why === 'pin' ? LOCKED : why === 'drm' ? ONLY_DR : 'Kunne ikke hente programmet', !why);
             }
         });
+    }
+
+    /** The season of the episode about to play, from the page it was picked on (a series' page lists it): its line and
+     * shelf without asking */
+    seasonFrom(page: Page, item: Item): void {
+        var season = seasonIn(page, item.id);
+        if (season && !(this.season && this.season.episodes === season.episodes)) {
+            this.dropShelf();
+            this.season = season;
+        }
     }
 
     /** After a failure (OK, or back online): plays the title again from where it stood */
@@ -257,10 +348,11 @@ export class VodPlayer implements KeyHandler {
         }
     }
 
-    /** Stops; returns the pending position report (null: none); keep: keep the held engine (play takes it over) */
-    stop(keep?: boolean): Promise<void> | null {
+    /** Stops; returns the pending position report (null: none); keep: keep the held engine (play takes it over);
+     * quiet: where it stopped is not reported (the viewer it played for has gone) */
+    stop(keep?: boolean, quiet?: boolean): Promise<void> | null {
         // Report where the user stopped, for "Se videre"
-        if (this.active) {
+        if (this.active && !quiet) {
             this.report();
         }
         var reported = this.lastReport;
@@ -273,12 +365,14 @@ export class VodPlayer implements KeyHandler {
         clearInterval(this.reportTimer);
         this.seekTo = -1;
         this.hideEndCard();
+        this.showSkip(null);
         this.menu.close();
+        this.closeShelf();
         if (!keep) {
             this.dropHeld();
             releaseVideo(this.video);
         }
-        this.osd.hide();
+        this.osd.close();
         this.subtitleView.show(null);
         return reported;
     }
@@ -287,18 +381,32 @@ export class VodPlayer implements KeyHandler {
         if (this.menu.open) {
             return this.menu.onKey(code);
         }
+        if (this.shelfOpen) {
+            return this.shelfKey(code);
+        }
+        // (a shelf asked for before its season came is not opened once another key came)
+        if (this.seasonAsk === 'due') {
+            this.seasonAsk = 'asking';
+        }
         switch (code) {
             case KEY.OK:
                 if (this.problem) {
                     this.retry();
                 } else if (this.nextIn > 0) {
                     this.playNext();
+                } else if (this.skip) {
+                    this.skipMark(this.skip);
                 } else if (this.suggesting) {
                     var suggestion = this.suggestion as Item;
                     this.onBack(this.stop());
                     this.onOpen(suggestion);
+                } else if (this.primed || this.video.ended && this.loaded !== this.access) {
+                    // The end, its countdown turned down, or another version chosen there: the title again from its
+                    // start, as OK on an ended video
+                    this.backIntoTitle(0);
+                    this.showOsd();
                 } else if (this.video.paused || this.video.ended) {
-                    this.video.play();
+                    play(this.video);
                     this.showOsd();
                 } else {
                     this.video.pause();
@@ -311,15 +419,21 @@ export class VodPlayer implements KeyHandler {
                 this.seekKey(code === KEY.LEFT ? -1 : 1);
                 return true;
             case KEY.UP:
-                // Up again while the bar shows on request: the menu, like Down
-                if (this.osd.asked) {
-                    this.openMenu();
-                } else {
+                // Up again while the bar shows on request: an episode's season above it, else the menu, like Down
+                if (!this.osd.asked) {
                     this.showOsd(true);
+                    this.askSeason(this.item);
+                } else if (this.season) {
+                    this.openShelf();
+                } else if (this.seasonAsk === 'asking') {
+                    this.seasonAsk = 'due';
+                } else {
+                    this.openMenu();
                 }
                 return true;
             case KEY.BLUE:
                 this.showOsd(true);
+                this.askSeason(this.item);
                 return true;
             case KEY.DOWN:
                 this.openMenu();
@@ -346,11 +460,12 @@ export class VodPlayer implements KeyHandler {
     /** Back: stops; a title whose picture ran stays loaded paused (hidden) for LEFT_MS, so playing it again continues
      * where it stood (a fresh load takes about 2.5 s to 'playing') */
     private leave(): Promise<void> | null {
+        this.dropShelf();
         var engine = this.engine;
         if (!engine || !this.item || !this.playback || this.stoodAt <= 0 || this.video.ended || this.held || this.problem) {
             return this.stop();
         }
-        var left: Held = { kind: 'left', item: this.item, engine: engine, hls: versionFor(this.playback, this.access).hls,
+        var left: Held = { kind: 'left', item: this.item, engine: engine, hls: this.fileOf(versionFor(this.playback, this.access)),
             at: this.video.currentTime };
         // (The shared video autoplays new media: autoplay in index.html)
         this.video.autoplay = false;
@@ -360,6 +475,8 @@ export class VodPlayer implements KeyHandler {
         this.video.style.display = '';
         this.held = left;
         var self = this;
+        // When the time is up, keys or not: while a Media Source exists the TV forces a garbage collection of about
+        // 0.1 s every 5 s, so keeping it till the keys rest costs more than the release's own hold
         this.leftTimer = setTimeout(function () { self.letGo(); }, LEFT_MS) as unknown as number;
         return reported;
     }
@@ -382,8 +499,14 @@ export class VodPlayer implements KeyHandler {
         this.stopEngine();
         this.frameRate = 0;
         this.startedAt = at;
+        this.loaded = this.access;
         var id = ++this.startId;
-        var hls = version.hls && !(this.mp4Only && version.mp4) ? version.hls : '';
+        var hls = this.mp4Only && version.mp4 ? '' : this.fileOf(version);
+        this.marks = hls || version.mp4 ? version.marks : [];
+        this.credits = creditsOf(this.marks);
+        this.mark = null;
+        this.skipped = false;
+        this.showSkip(null);
         // The engine play() took over, if it matches (already loaded paused: it continues)
         var taken = this.held && this.held.kind === 'taken' ? this.held : null;
         if (!taken || taken.hls !== hls || taken.at !== at) {
@@ -392,7 +515,7 @@ export class VodPlayer implements KeyHandler {
         }
         if (hls) {
             // The engine seeks to at itself; the picture comes once the playlists are read
-            this.engine = taken ? taken.engine : this.newEngine(version, at);
+            this.engine = taken ? taken.engine : this.newEngine(version, hls, at);
             this.held = null;
             this.video.autoplay = true;
         } else if (version.mp4) {
@@ -411,7 +534,7 @@ export class VodPlayer implements KeyHandler {
             });
         }
         if (!document.hidden) {
-            video.play();
+            play(video);
             return;
         }
         // Started while another app is in front: play once the app is visible
@@ -421,16 +544,21 @@ export class VodPlayer implements KeyHandler {
             if (!document.hidden) {
                 document.removeEventListener('visibilitychange', wake);
                 if (player.active && player.playback === playback) {
-                    video.play();
+                    play(video);
                 }
             }
         };
         document.addEventListener('visibilitychange', wake);
     }
 
-    /** An engine for version from at on this player's video. Its failures count once it is the playing engine; a
-     * preloaded one that fails is released and the next episode starts normally */
-    private newEngine(version: Version, at: number): VodEngine {
+    /** The HLS this start plays of version: its 4K one, unless that did not play */
+    private fileOf(version: Version): string {
+        return this.hdOnly ? version.hls : hlsOf(version);
+    }
+
+    /** An engine for hls of version from at on this player's video. Its failures count once it is the playing
+     * engine; a preloaded one that fails is released and the next episode starts normally */
+    private newEngine(version: Version, hls: string, at: number): VodEngine {
         var self = this;
         var engine: VodEngine = new VodEngine(this.video, function (why: string) {
             if (self.engine !== engine) {
@@ -439,15 +567,45 @@ export class VodPlayer implements KeyHandler {
                 }
                 return;
             }
-            if (why !== 'network' && version.mp4) {
-                // Media Source cannot play it (picture, key or playlists): DR's MP4 in the TV's player
-                self.mp4Only = true;
+            var failed = function () {
+                self.fail(why === 'drm' ? ONLY_DR : 'Programmet kan ikke afspilles lige nu', why !== 'drm');
+            };
+            if (why === 'network' || !self.item || !self.playback) {
+                failed();
+                return;
+            }
+            // This title's 4K does not play: its H.264 version for this start
+            if (hls === version.uhd) {
+                noteStall(self.item.title, '4K: ' + why);
+                self.hdOnly = true;
                 self.start(self.stoodAt || at);
                 return;
             }
-            self.fail(why === 'drm' ? ONLY_DR : 'Programmet kan ikke afspilles lige nu', why !== 'drm');
+            // Media Source cannot play it (picture, key or playlists): DR's MP4 in the TV's player, if it has one
+            var item = self.item;
+            var playback = self.playback;
+            var id = self.playId;
+            var toMp4 = function () {
+                mp4For(item, playback, versionFor(playback, self.access)).then(function (mp4) {
+                    if (!self.active || self.playId !== id || self.engine !== engine) {
+                        return;
+                    }
+                    if (mp4) {
+                        self.mp4Only = true;
+                        self.start(self.stoodAt || at);
+                    } else {
+                        failed();
+                    }
+                });
+            };
+            // Refused: DR's words abroad, where its MP4 would be refused too
+            if (why === REFUSED) {
+                self.ifAbroad(toMp4);
+            } else {
+                toMp4();
+            }
         });
-        engine.load(version.hls, at, qualityHeight(), wishedQuality() === 'auto');
+        engine.load(hls, at, qualityHeight(), wishedQuality() === 'auto');
         return engine;
     }
 
@@ -455,20 +613,23 @@ export class VodPlayer implements KeyHandler {
     private prime(next: Item): void {
         var self = this;
         var item = this.item;
-        Promise.all([getPlayback(next), watchedPosition(next)]).then(function (got) {
+        // (where it starts is known if it was prepared at the credits)
+        var start = this.nextAt >= 0 ? this.nextAt : startAt(next);
+        Promise.all([getPlayback(next), start]).then(function (got) {
             if (!self.active || self.item !== item || self.next !== next || self.nextIn <= 0 || self.held) {
                 return;
             }
             var version = wishedVersion(got[0] as Playback);
-            if (!version.hls) {
+            var hls = hlsOf(version);
+            if (!hls) {
                 return;
             }
-            var at = startFrom(got[1] as number, next);
+            var at = got[1] as number;
             // Release the finished title; the shared video autoplays new media (autoplay in index.html), so turn
             // that off until the next episode is wanted
             self.stopEngine();
             self.video.autoplay = false;
-            self.held = { kind: 'next', item: next, engine: self.newEngine(version, at), hls: version.hls, at: at };
+            self.held = { kind: 'next', item: next, engine: self.newEngine(version, hls, at), hls: hls, at: at };
         }, function () { return undefined; });
     }
 
@@ -487,7 +648,7 @@ export class VodPlayer implements KeyHandler {
         }
     }
 
-    /** From the end countdown back into the played title (a seek, the menu): reloads it at at and drops the next
+    /** From the end back into the played title (a seek, OK, Start forfra): reloads it at at and drops the next
      * episode (no countdown, no suggestion) */
     private backIntoTitle(at: number): void {
         this.dropHeld();
@@ -524,9 +685,29 @@ export class VodPlayer implements KeyHandler {
         }
     }
 
+    /** DR refused the stream, or the TV's player could not play it: DR is asked where it places the viewer (only
+     * now), and a viewer abroad gets DR's words for it; otherwise() else */
+    private ifAbroad(otherwise?: () => void): void {
+        var self = this;
+        var id = this.startId;
+        refusal().then(function (words) {
+            if (self.active && self.startId === id) {
+                if (words) {
+                    self.fail(words, false);
+                } else if (otherwise) {
+                    otherwise();
+                }
+            }
+        });
+    }
+
     /** retryable: OK (or the internet coming back) retries from where it stood */
     private fail(message: string, retryable: boolean): void {
+        this.closeShelf();
         this.dropHeld();
+        // (a countdown begun at the credits stops: the next episode does not start over the message)
+        this.hideEndCard();
+        this.showSkip(null);
         this.problem = message;
         this.retryable = retryable;
         this.endWatch();
@@ -595,27 +776,37 @@ export class VodPlayer implements KeyHandler {
                     self.track = self.tracks[url];
                 }
             }
+        }, function () {
+            // No subtitles shown; choosing them again asks again
         });
     }
 
     private tick(): void {
         var t = this.video.currentTime;
         this.subtitleView.show(this.track ? this.track.textAt(t) : null);
+        if (this.marks.length) {
+            this.checkMarks(t);
+        }
         if (this.osd.shown && this.seekTo < 0) {
             this.drawTime(t);
-            // A quality step down shows at once (only written when it changed)
+            // A quality step shows at once (only written when it changed)
             this.showQuality();
         }
     }
 
     private showQuality(): void {
+        // (While the next episode is held the video has its picture: the tag keeps the finished title's)
+        if (this.primed) {
+            return;
+        }
         this.osd.setQuality(this.video.videoHeight, this.engine ? this.engine.frameRate : this.frameRate);
     }
 
     /** The video's duration (a programme still on air: its length in the guide) */
     private duration(): number {
-        // (While the next episode is held, the video has its duration)
-        var d = this.primed ? 0 : this.video.duration;
+        // (While the next episode is held, the video has that one's: the finished title's length is where it
+        // ended; while a start's window is up, the video has the window's end: the engine knows the real one)
+        var d = this.primed ? this.endedAt : (this.engine && this.engine.realLength) || this.video.duration;
         return d && isFinite(d) ? d : (this.item ? this.item.duration : 0);
     }
 
@@ -629,6 +820,8 @@ export class VodPlayer implements KeyHandler {
         // From the end countdown: back into the played title, reloaded where the presses rest
         var fromEnd = this.primed;
         this.hideEndCard();
+        // (OK is not to skip a mark while the jump is under way)
+        this.showSkip(null);
         var now = Date.now();
         var quick = now - this.lastSeekKey < 300;
         this.lastSeekKey = now;
@@ -645,29 +838,40 @@ export class VodPlayer implements KeyHandler {
         // to it (one press: 2.0 -> 1.4 s, two: 3.0 -> 2.2 s); not while the title still loads
         var atOnce = !fromEnd && this.video.readyState > 0;
         if (atOnce) {
-            this.video.currentTime = this.seekTo;
+            this.seekVideo(this.seekTo);
         }
         this.seekTimer = setTimeout(function () {
             if (self.primed) {
                 self.backIntoTitle(self.seekTo);
             } else if (!atOnce && self.video.readyState > 0) {
-                self.video.currentTime = self.seekTo;
+                self.seekVideo(self.seekTo);
             }
             self.seekTo = -1;
             self.osd.setMarker(-1);
         }, SEEK_MS) as unknown as number;
     }
 
+    /** Seeks the video to t (s): through the engine when one plays (it may have told the TV a shorter length than
+     * the video's, where a seek past it would stop) */
+    private seekVideo(t: number): void {
+        if (this.engine) {
+            this.engine.seek(t);
+        } else {
+            this.video.currentTime = t;
+        }
+    }
+
     /** withText: include the title's description (the user asked for the bar, not a seek) */
     private showOsd(withText?: boolean): void {
         this.raiseSubtitles(true);
-        this.osd.setLine(this.keysLine());
         this.showQuality();
         this.osd.setDescription(this.item ? this.item.description : '');
         if (this.seekTo < 0) {
-            this.drawTime(this.video.currentTime);
+            this.drawTime(this.primed ? this.endedAt : this.video.currentTime);
         }
         this.osd.show(withText);
+        // (once shown: whether it shows on request is known then)
+        this.osd.setLine(this.keysLine());
     }
 
     /** Subtitles move up above the bar while it shows */
@@ -675,7 +879,11 @@ export class VodPlayer implements KeyHandler {
         toggleClass(this.subtitleBox, 'vod-subtitles--up', up);
     }
 
+    /** The keys' hints (while the bar shows on request Up again opens the season's episodes) */
     private keysLine(): string {
+        if (this.shelfOpen) {
+            return 'OK: afspil afsnittet  ·  venstre/højre: flyt  ·  ned: luk';
+        }
         if (this.problem) {
             return this.retryable ? 'OK: prøv igen  ·  Back: tilbage' : 'Back: tilbage';
         }
@@ -685,19 +893,186 @@ export class VodPlayer implements KeyHandler {
         if (this.suggesting) {
             return 'OK: se mere  ·  Back: tilbage';
         }
-        if (this.video.ended) {
+        if (this.video.ended || this.primed) {
             return 'Slut  ·  OK: se igen  ·  Back: tilbage';
         }
-        return this.video.paused ? 'Pause  ·  OK: afspil  ·  ned: menu' : 'OK: pause  ·  venstre/højre: spol  ·  ned: menu';
+        if (this.skip) {
+            return 'OK: ' + skipText(this.skip).toLowerCase() + '  ·  venstre/højre: spol  ·  ned: menu';
+        }
+        var up = this.osd.asked && this.season ? '  ·  op: afsnit' : '';
+        return (this.video.paused ? 'Pause  ·  OK: afspil' : 'OK: pause  ·  venstre/højre: spol') + up + '  ·  ned: menu';
+    }
+
+    // ---- the season's episodes
+
+    /** The line over the title: an episode's series, season and number once its season is known ("Matador  ·  Sæson
+     * 1  ·  Afsnit 17 af 24"), else DR's own subtitle */
+    private where(item: Item): string {
+        var season = this.season;
+        if (!season) {
+            return item.subtitle;
+        }
+        var parts = season.showTitle ? [season.showTitle] : [];
+        if (season.number) {
+            parts.push('Sæson ' + season.number);
+        }
+        var n = item.episodeNumber;
+        var count = season.episodes.length;
+        if (n) {
+            parts.push('Afsnit ' + n + (n <= count ? ' af ' + count : ''));
+        }
+        return parts.length ? parts.join('  ·  ') : item.subtitle;
+    }
+
+    /** An episode's season, from its page: one request, none when it is kept or the season is known already */
+    private askSeason(item: Item | null): void {
+        if (!item || item.type !== 'episode' || !item.path || this.season || this.seasonAsk) {
+            return;
+        }
+        this.seasonAsk = 'asking';
+        var self = this;
+        var settle = function (page: Page | null) {
+            // (another title plays meanwhile: it asks for its own)
+            if (self.item !== item) {
+                return;
+            }
+            var due = self.seasonAsk === 'due';
+            self.season = page ? seasonIn(page, item.id) : null;
+            self.seasonAsk = page && !self.season ? 'none' : '';
+            if (self.season) {
+                self.osd.setHead(self.logo, self.where(item));
+                self.osd.setLine(self.keysLine());
+            }
+            // (Up again while it was on its way: the shelf, else the menu as without one; not when the bar went)
+            if (due && self.osd.asked) {
+                if (self.season) {
+                    self.openShelf();
+                } else {
+                    self.openMenu();
+                }
+            }
+        };
+        getPage(item.path).then(settle, function () {
+            settle(null);
+        });
+    }
+
+    /** Shows the season's episodes above the bar, the playing one flagged and focused */
+    private openShelf(): void {
+        var season = this.season;
+        if (!this.item || !season) {
+            return;
+        }
+        this.showSkip(null);
+        // (a countdown to the next episode ends: it does not start one while the viewer picks)
+        if (this.nextIn > 0) {
+            this.hideEndCard();
+        }
+        if (!this.shelf) {
+            this.buildShelf(season);
+        }
+        this.shelfOpen = true;
+        // (laid out before the row measures its tiles)
+        this.osd.showShelf(true);
+        this.markShelf();
+        this.showOsd();
+    }
+
+    /** The row of the season's episodes */
+    private buildShelf(season: EpisodeSeason): void {
+        var heading = (season.number ? 'Sæson ' + season.number + '  ·  ' : '') + season.episodes.length + ' afsnit';
+        var row = new RowView(staticRow('shelf', heading, season.episodes));
+        row.el.style.height = rowPitch('landscape') + 'px';
+        this.osd.shelf.appendChild(row.el);
+        this.shelf = row;
+        var self = this;
+        row.load(function () {
+            if (self.shelf === row) {
+                self.markShelf();
+            }
+        });
+    }
+
+    /** The shelf's tile of the playing episode flagged and focused, once its tiles are there; when another episode
+     * plays than at the shelf's last look, the bars of how far each was watched (DR's positions: one request, none
+     * while they are kept) */
+    private markShelf(): void {
+        var item = this.item;
+        if (!this.shelf || !this.shelf.loaded || !this.shelfOpen || !item) {
+            return;
+        }
+        var shelf: RowView = this.shelf;
+        var self = this;
+        if (shelf.flag(item.id, 'Spiller nu')) {
+            markWatched(shelf.items).then(function () {
+                if (self.shelf === shelf) {
+                    shelf.showProgress();
+                }
+            }, function () { return undefined; });
+        }
+        shelf.moveTo(item.id);
+        shelf.setActive(true);
+    }
+
+    private shelfKey(code: number): boolean {
+        var shelf = this.shelf as RowView;
+        switch (code) {
+            case KEY.LEFT:
+            case KEY.RIGHT:
+                shelf.move(code === KEY.LEFT ? -1 : 1);
+                return true;
+            case KEY.OK:
+                var pick = shelf.focused;
+                var item = this.item;
+                this.closeShelf();
+                // Another episode plays from where the user got to in it (the position of this one is reported)
+                if (pick && item && pick.id !== item.id) {
+                    this.play(pick);
+                } else {
+                    this.showOsd();
+                }
+                return true;
+            case KEY.DOWN:
+            case KEY.BACK:
+                this.closeShelf();
+                this.showOsd();
+                return true;
+            case KEY.UP:
+                return true;
+        }
+        return false;
+    }
+
+    private closeShelf(): void {
+        if (this.seasonAsk === 'due') {
+            this.seasonAsk = 'asking';
+        }
+        if (this.shelfOpen) {
+            this.shelfOpen = false;
+            (this.shelf as RowView).setActive(false);
+            this.osd.showShelf(false);
+        }
+    }
+
+    /** The shelf's tiles let go (the player left, or another season plays) */
+    private dropShelf(): void {
+        this.closeShelf();
+        if (this.shelf) {
+            this.osd.shelf.innerHTML = '';
+            this.shelf = null;
+        }
     }
 
     // ---- menu
 
     private openMenu(): void {
-        // From the end countdown: back into the played title, at its end
-        if (this.primed) {
-            this.backIntoTitle(this.endedAt);
+        this.closeShelf();
+        // The countdown ends (at the credits the title plays on; at the end the next episode stays held, for its
+        // entry below)
+        if (this.nextIn > 0) {
+            this.hideEndCard();
         }
+        this.showSkip(null);
         var self = this;
         var playback = this.playback;
         var entries = subtitleGroup(this.subtitleOptions(), function () { return self.subtitles; }, function (choice) {
@@ -713,18 +1088,22 @@ export class VodPlayer implements KeyHandler {
                 wishAccess(choice);
                 if (choice !== self.access) {
                     self.access = choice;
-                    self.start(self.video.currentTime || self.startedAt);
+                    // (a title that has ended is not loaded again at its end: the choice plays from its next start)
+                    if (!self.primed && !self.video.ended) {
+                        self.start(self.video.currentTime || self.startedAt);
+                    }
                 }
             }));
         }
         entries.push({ heading: 'Afspilning' }, {
             label: 'Start forfra',
             action: function () {
-                // After a failure or while loading (also from the end countdown): reload from the beginning
-                if (self.problem || !self.video.readyState) {
+                // After a failure, while loading, with the next episode held at the end or another version chosen
+                // there: reload from the beginning
+                if (self.problem || !self.video.readyState || self.primed || self.loaded !== self.access) {
                     self.backIntoTitle(0);
                 } else {
-                    self.video.currentTime = 0;
+                    self.seekVideo(0);
                 }
                 return true;
             }
@@ -761,6 +1140,13 @@ export class VodPlayer implements KeyHandler {
             return;
         }
         var t = Math.floor(this.video.currentTime || 0);
+        // Watched to its end from its last 5 % (DR's web player saves the length then) or its end credits (where
+        // the next episode comes): its length goes, so DR takes it out of "Se videre" (DR itself only from 98 %)
+        var length = Math.floor(this.duration());
+        var credits = this.credits;
+        if (length && (t >= length * (1 - END_SHARE) || (credits && t >= credits.from))) {
+            t = length;
+        }
         if (this.item && t > 0 && t !== this.reported) {
             this.reported = t;
             this.lastReport = reportPosition(this.item, t).then(null, function () {
@@ -771,7 +1157,7 @@ export class VodPlayer implements KeyHandler {
 
     // ---- the end
 
-    /** What comes after the title (fetched once it plays, so it does not delay the start) */
+    /** What comes after the title */
     private lookAhead(item: Item): void {
         var self = this;
         getNext(item).then(function (next) {
@@ -792,31 +1178,106 @@ export class VodPlayer implements KeyHandler {
         // Watched to the end: DR takes it out of "Se videre"
         this.report();
         this.menu.close();
+        this.closeShelf();
+        this.showSkip(null);
         var next = this.next;
-        var after = next || this.suggestion;
-        if (after) {
-            setSrc(this.nextImg, imageUrl(after.images.tile || after.images.wallpaper, px(356), px(200)));
-            setText(this.nextTitle, after.title);
-            this.nextCard.style.display = 'block';
-        }
         if (!next) {
-            this.suggesting = !!after;
-            setText(this.nextLabel, 'Du vil måske også kunne lide');
+            var suggestion = this.suggestion;
+            if (suggestion) {
+                this.showCard(suggestion);
+                setText(this.nextLabel, 'Du vil måske også kunne lide');
+            }
+            this.suggesting = !!suggestion;
             this.showOsd();
             return;
         }
-        this.nextIn = NEXT_COUNTDOWN_S;
-        this.showOsd();
-        // Preload the next one paused meanwhile, so its start continues at once
+        // (The countdown may run since the credits began)
+        if (this.nextIn <= 0) {
+            this.countDown(next);
+        }
+        // The decoder is free now: the next one is preloaded paused meanwhile, so its start continues at once
         this.endedAt = this.video.currentTime;
         this.prime(next);
+    }
+
+    /** The skip button for the intro or recap the picture is in, and the countdown to the next episode once the
+     * credits begin. Writes only on a change: this runs with every timeupdate */
+    private checkMarks(t: number): void {
+        var at: Mark | null = null;
+        for (var i = 0; i < this.marks.length && !at; i++) {
+            var m = this.marks[i];
+            if (m.kind !== 'credits' && m.from <= t && t < m.to) {
+                at = m;
+            }
+        }
+        if (at !== this.mark) {
+            this.mark = at;
+            this.markFrom = t;
+            this.skipped = false;
+        }
+        var video = this.video;
+        // (only while the picture runs: not while it loads, is paused, a jump is under way or the menu or the season's
+        // episodes show)
+        var free = !video.paused && video.readyState > 2 && this.seekTo < 0 && this.nextIn <= 0 && !this.menu.open &&
+            !this.shelfOpen;
+        this.showSkip(at && !this.skipped && free && (t < this.markFrom + SKIP_S || this.osd.shown) ? at : null);
+        // The credits: the next episode counts down while they play, prepared meanwhile (the title still plays, so
+        // it cannot be preloaded in the video)
+        var next = this.next;
+        var credits = this.credits;
+        if (credits && next && free && !this.creditsDone && t >= credits.from && !video.ended) {
+            this.creditsDone = true;
+            this.countDown(next);
+            var self = this;
+            prepareStart(next).then(function (at) {
+                if (self.next === next) {
+                    self.nextAt = at;
+                }
+            });
+        }
+    }
+
+    private showSkip(mark: Mark | null): void {
+        if (mark === this.skip) {
+            return;
+        }
+        this.skip = mark;
+        if (mark) {
+            setText(this.skipButton, skipText(mark));
+        }
+        this.skipButton.style.display = mark ? 'block' : 'none';
+        if (this.osd.shown) {
+            this.osd.setLine(this.keysLine());
+        }
+    }
+
+    /** OK on the skip button: a second past the mark's end, as DR's own player */
+    private skipMark(mark: Mark): void {
+        this.skipped = true;
+        this.showSkip(null);
+        var duration = this.duration();
+        this.seekVideo(duration ? Math.min(mark.to + 1, duration - 1) : mark.to + 1);
+    }
+
+    /** The end card for after: the next episode, or a suggestion */
+    private showCard(after: Item): void {
+        setSrc(this.nextImg, imageUrl(after.images.tile || after.images.wallpaper, px(356), px(200)));
+        setText(this.nextTitle, after.title);
+        this.nextCard.style.display = 'block';
+    }
+
+    /** Counts down to next on the end card; at nought it plays */
+    private countDown(next: Item): void {
+        this.showCard(next);
+        this.nextIn = NEXT_COUNTDOWN_S;
+        this.showOsd();
         var self = this;
         var count = function () {
             // Paused while another app is in front, so the next episode does not start unseen
             if (document.hidden) {
                 return;
             }
-            setText(self.nextLabel, nextLabel(next as Item) + '  ·  om ' + self.nextIn + ' s');
+            setText(self.nextLabel, nextLabel(next) + '  ·  om ' + self.nextIn + ' s');
             if (self.nextIn-- <= 0) {
                 self.playNext();
             }
@@ -837,26 +1298,64 @@ export class VodPlayer implements KeyHandler {
         var next = this.next;
         this.hideEndCard();
         if (next) {
-            this.play(next);
+            this.play(next, this.nextAt >= 0 ? this.nextAt : undefined);
         }
     }
 }
 
-/** Prepares the focused title (its Afspil button, an episode) for a fast start: fetches DR's playback info and the
- * resume position (both cached a while) and prefetches its HLS playlists and key (kept by the engine) */
-export function prepareStart(item: Item): void {
-    watchedPosition(item).then(null, function () { return undefined; });
-    getPlayback(item).then(function (playback) {
-        var version = wishedVersion(playback);
-        if (version.hls) {
-            prefetchStart(version.hls, qualityHeight());
+/** Counts the starts prepared and dropped: one that another, or a drop, came after asks the engine for nothing */
+var prepared = 0;
+/** The title whose start was got ready last ('': none, or dropped) */
+var preparedId = '';
+
+/** Prepares the focused title (its Afspil button, an episode, its tile where OK plays it) for a fast start: fetches
+ * DR's playback info and the resume position (both cached a while) and prefetches its HLS playlists and key (kept
+ * by the engine). Resolves with where it will start (s) */
+export function prepareStart(item: Item): Promise<number> {
+    var mine = ++prepared;
+    preparedId = item.id;
+    var at = startAt(item);
+    Promise.all([getPlayback(item), at]).then(function (got) {
+        var hls = hlsOf(wishedVersion(got[0]));
+        if (hls && mine === prepared) {
+            // (with where it will start: the first pieces of the picture and the sound are fetched too)
+            prefetchStart(hls, qualityHeight(), got[1]);
         }
     }, function () { return undefined; });
+    return at;
+}
+
+/** The focus went on to keep (null: to nothing that starts a title). Unless that is the title whose start was got
+ * ready last, nothing more is asked for that start, and its media still on its way is given up (a walk over tiles
+ * then loads no media under its keys) */
+export function dropStart(keep: Item | null): void {
+    if (preparedId && !(keep && keep.id === preparedId)) {
+        preparedId = '';
+        prepared++;
+        dropAhead();
+    }
 }
 
 /** DR's version of the title for the access service the user wishes (where the title has it) */
 function wishedVersion(playback: Playback): Version {
     return versionFor(playback, accessFor(wishedAccess(), accessOptions(playback)));
+}
+
+/** Where the title starts: the user's position in it (watchedPosition answers 0 when it cannot be had) */
+function startAt(item: Item): Promise<number> {
+    return watchedPosition(item).then(function (position) {
+        return startFrom(position, item);
+    });
+}
+
+/** The first of the marks that is the end credits (null: none) */
+function creditsOf(marks: Mark[]): Mark | null {
+    for (var i = 0; i < marks.length; i++) {
+        if (marks[i].kind === 'credits') {
+            return marks[i];
+        }
+    }
+    return null;
 }
 
 /** The resume position, or 0 when it is near the start or the end */
@@ -869,6 +1368,12 @@ function startFrom(position: number, item: Item): number {
 function versionFor(playback: Playback, access: Access): Version {
     return access === 'spoken' ? playback.spoken : access === 'described' ? playback.described :
         access === 'signed' ? playback.signed : playback.standard;
+}
+
+/** The HLS of version that plays at the wished quality: DR's 4K one where that goes above 1080p and the title has
+ * it, else the H.264 one */
+function hlsOf(version: Version): string {
+    return version.uhd && qualityHeight() > 1080 ? version.uhd : version.hls;
 }
 
 /** Playable: HLS for Media Source, or an MP4 or the live archive for the TV's own player */
@@ -893,4 +1398,8 @@ function accessOptions(playback: Playback): Access[] {
 
 function nextLabel(next: Item): string {
     return next.type === 'episode' ? 'Næste afsnit' : 'Næste';
+}
+
+function skipText(mark: Mark): string {
+    return mark.kind === 'intro' ? 'Spring intro over' : 'Spring resumé over';
 }

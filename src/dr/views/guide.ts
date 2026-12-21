@@ -12,7 +12,7 @@ import { h, px, setShown, setSrc, setText, toggleClass, translate } from '../../
 import { KEY } from '../../core/keys.js';
 import { danishClock } from '../../core/danish-time.js';
 import { boxRect, Rect } from '../../player/video.js';
-import { GUIDE_HOURS, LiveData, LiveScreen, PREVIEW_MS, programmeWhen } from './live.js';
+import { GUIDE_HOURS, LiveData, LiveScreen, noChannels, PREVIEW_MS, programmeWhen } from './live.js';
 
 var MIN_MS = 60 * 1000;
 var HALF_HOUR_MS = 30 * MIN_MS;
@@ -68,16 +68,17 @@ export class GuideView implements LiveScreen {
     private aim: number | null = null;
     /** The preview was asked to play (the focused programme is on now and the channel on air) */
     private previewing = false;
-    private shown = false;
+    shown = false;
     private hasFocus = true;
     private previewTimer = 0;
     private rect: Rect | null = null;
 
     /** onPreview: play that channel small (-1: stop), running reports whether its picture runs;
-     * onProgramme: OK on a programme; onMore: its full text (blue key) */
+     * onProgramme: OK on a programme; onMore: its full text (blue key); onAgain: ask for the channels again (OK
+     * after their answer failed) */
     constructor(private onPreview: (index: number, running?: (running: boolean) => void) => void,
                 private onProgramme: (index: number, p: Programme) => void,
-                private onMore: (index: number, p: Programme) => void) {
+                private onMore: (index: number, p: Programme) => void, private onAgain: () => void) {
         this.el = h('div', 'bd-guide');
         setShown(this.el, false);
         var info = h('div', 'bd-guide-info');
@@ -130,6 +131,14 @@ export class GuideView implements LiveScreen {
         this.shown = false;
         clearTimeout(this.previewTimer);
         this.onPreview(-1);
+    }
+
+    retry(): boolean {
+        if (this.data.empty !== 'failed') {
+            return false;
+        }
+        this.onAgain();
+        return true;
     }
 
     /** Every half minute: moves the now line and marks, the focus with the
@@ -460,6 +469,13 @@ export class GuideView implements LiveScreen {
     private fillInfo(nowMs: number): void {
         var r = this.rows[this.row];
         if (!r) {
+            // No channel: nothing of the one before stays
+            var none = noChannels(this.data);
+            setSrc(this.preview, '');
+            setText(this.info.channel, '');
+            setText(this.info.title, none.title);
+            setText(this.info.time, '');
+            setText(this.info.text, none.text);
             return;
         }
         // A channel without programmes: its name only

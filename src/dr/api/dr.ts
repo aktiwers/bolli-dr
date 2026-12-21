@@ -2,20 +2,25 @@
 // Responses are reduced right away to the few fields the app uses, so the
 // large raw objects can be dropped.
 
+import { backend } from './backend.js';
+import { danishOffset } from '../../core/danish-time.js';
 import { px } from '../../core/dom.js';
-import { getJson } from '../../core/http.js';
+import { getJson, HttpError } from '../../core/http.js';
 import { oldEngine } from '../../core/platform.js';
 import { cached } from './cache.js';
-import { clockFromLocalIso, utcDate } from '../../core/time.js';
+import { pageAddress, short } from './params.js';
+import { clockFromLocalIso, pad2, utcDate } from '../../core/time.js';
 
-var API = 'https://production-cdn.dr-massive.com/api';
-var COMMON = 'device=web_browser&lang=da';
-/** DR's "Se live tv" list: every live channel with its stream URLs */
-var LIVE_LIST_ID = '155156';
 /** DRTV Ekstra, DR's channel for events (sport, royal occasions). It is on
  * air only while DR schedules something (otherwise its stream is a grey
- * waiting picture) and in DR's list only then, so the app adds it last. */
-var EVENT_CHANNEL_ID = '192100';
+ * waiting picture) and not in DR's list of live channels, so the app adds it
+ * last. Its page has the channel itself and that list, with every stream URL:
+ * all the channels in one request, and by a path both backends know (their
+ * ids differ). */
+var EVENT_CHANNEL = '192100';
+var EVENT_CHANNEL_PAGE = '/kanal/drtv-ekstra_' + EVENT_CHANNEL;
+/** Asked when DR does not know that page (a renamed channel has a new path): its list, without DRTV Ekstra */
+var MAIN_CHANNEL_PAGE = '/kanal/dr1_20875';
 var HOUR_MS = 60 * 60 * 1000;
 /** A channel's guide for the Live screen's shelf is refetched after this long
  * (the shelf picks the past and coming programmes from it by the clock) */
@@ -23,6 +28,8 @@ var GUIDE_TTL = 30 * 60 * 1000;
 
 export interface Channel {
     id: string;
+    /** DR's number for the channel: the end of its path on both backends (the old one's id) */
+    num: string;
     title: string;
     color: string;
     hls: string;
@@ -61,8 +68,14 @@ interface RawChannel {
     id: string;
     type: string;
     title: string;
+    path?: string;
     images?: RawImages;
     customFields?: { [key: string]: string | undefined };
+}
+/** A channel's page: the channel, and DR's live channels as a list */
+interface RawChannelPage {
+    item?: RawChannel;
+    entries?: { list?: { items?: RawChannel[] } }[];
 }
 interface RawSchedule {
     id: string;
@@ -71,7 +84,10 @@ interface RawSchedule {
     endDate: string;
     startTimeInDefaultTimeZone?: string;
     endTimeInDefaultTimeZone?: string;
-    item?: { id?: string | number; title?: string; shortDescription?: string; description?: string; images?: RawImages; path?: string };
+    item?: {
+        id?: string | number; title?: string; shortDescription?: string; description?: string; images?: RawImages; path?: string;
+        customFields?: { HideProgramCTA?: string };
+    };
 }
 interface RawChannelSchedules { channelId: string; schedules: RawSchedule[] }
 
@@ -81,6 +97,9 @@ function usable(url: string | undefined): string {
 
 /** The format of tile pictures: lossy WebP, or JPEG on webOS TV 1.x-2.x's old engine, which decodes no WebP */
 var TILE_FORMAT = oldEngine() ? 'jpg' : 'webp';
+/** The new backend's picture host answers over https alone and refuses the old engine's connection: no picture
+ * is asked for there (a tile shows its title alone), where each would fail and be logged */
+var NO_PICTURES = oldEngine() ? '//shain-api.drtv-platform.dr.dk/' : '';
 
 /**
  * An image-service URL at a given size. DR's own URLs ask for lossless PNG at
@@ -88,8 +107,11 @@ var TILE_FORMAT = oldEngine() ? 'jpg' : 'webp';
  * PNG because they need transparency.
  */
 export function imageUrl(url: string | undefined, width: number, height: number, format?: 'webp' | 'png'): string {
-    if (!url || url.indexOf('/ResizeImage/') === -1) {
-        return url || '';
+    if (!url || (NO_PICTURES && url.indexOf(NO_PICTURES) !== -1)) {
+        return '';
+    }
+    if (url.indexOf('/ResizeImage/') === -1) {
+        return url;
     }
     var f = format || TILE_FORMAT;
     var out = setParam(url, 'Format', "'" + f + "'");
@@ -127,8 +149,10 @@ export function toChannel(raw: RawChannel): Channel | null {
     if (raw.type !== 'channel' || !hls) {
         return null;
     }
+    var num = /_(\d+)$/.exec(raw.path || '');
     return {
         id: String(raw.id),
+        num: num ? num[1] : '',
         title: raw.title,
         color: cf.channelHexColour || '#444444',
         hls: hls,
@@ -137,48 +161,87 @@ export function toChannel(raw: RawChannel): Channel | null {
         hlsSyn: usable(cf.hlsSynURL),
         logo: (raw.images || {}).logo || '',
         image: (raw.images || {}).tile || '',
-        offAir: String(raw.id) === EVENT_CHANNEL_ID ? cf.noScheduleTitle_max39char || 'Ingen udsendelse lige nu' : ''
+        offAir: num && num[1] === EVENT_CHANNEL ? cf.noScheduleTitle_max39char || 'Ingen udsendelse lige nu' : ''
     };
+}
+
+/** Minutes Danish time is ahead of UTC, by the hour since 1970 (it changes on the hour) */
+var offsets: { [hour: number]: number } = {};
+
+/** Danish wall-clock "hh:mm" for an instant, as danishClock gives it. A guide has hundreds of programmes: the
+ * offset is worked out once per hour of it, and no Date is made per programme */
+function clockAt(ms: number): string {
+    var hour = Math.floor(ms / HOUR_MS);
+    var minutes = Math.floor(ms / 60000) + (offsets[hour] || (offsets[hour] = danishOffset(ms)));
+    return pad2(Math.floor(minutes / 60) % 24) + ':' + pad2(minutes % 60);
 }
 
 export function toProgramme(raw: RawSchedule): Programme {
     var item = raw.item || {};
+    var start = Date.parse(raw.startDate);
+    var end = Date.parse(raw.endDate);
+    // The new backend names an item for every programme, and marks one it does not offer on demand (yet): that item
+    // and its page are not found, so it is taken as the old backend gives such a programme, without them. The mark
+    // goes once DR offers it, as DR's own app shows its play button then
+    var offered = !(item.customFields && item.customFields.HideProgramCTA);
     return {
         id: raw.id,
         channelId: String(raw.channelId),
-        start: Date.parse(raw.startDate),
-        end: Date.parse(raw.endDate),
-        startClock: clockFromLocalIso(raw.startTimeInDefaultTimeZone),
-        endClock: clockFromLocalIso(raw.endTimeInDefaultTimeZone),
+        start: start,
+        end: end,
+        // The new backend gives the times in UTC only
+        startClock: raw.startTimeInDefaultTimeZone ? clockFromLocalIso(raw.startTimeInDefaultTimeZone) : clockAt(start),
+        endClock: raw.endTimeInDefaultTimeZone ? clockFromLocalIso(raw.endTimeInDefaultTimeZone) : clockAt(end),
         title: item.title || '',
         description: item.shortDescription || item.description || '',
         image: (item.images || {}).tile || '',
-        itemId: item.id ? String(item.id) : '',
-        path: item.path || ''
+        itemId: offered && item.id ? String(item.id) : '',
+        path: offered ? item.path || '' : ''
     };
 }
 
-/** DR's live channels, then DRTV Ekstra when DR's list does not have it */
-export function fetchChannels(): Promise<Channel[]> {
-    var list = getJson<{ items: RawChannel[] }>(API + '/lists/' + LIVE_LIST_ID + '?page_size=24&sub=Anonymous&' + COMMON);
-    var extra = getJson<RawChannel>(API + '/items/' + EVENT_CHANNEL_ID + '?sub=Anonymous&' + COMMON).then(null, function () {
-        return null;
-    });
-    return Promise.all([list, extra]).then(function (replies) {
-        var raws = replies[0].items;
-        var event = replies[1];
-        if (event && !raws.some(function (r) { return String(r.id) === EVENT_CHANNEL_ID; })) {
-            raws.push(event);
+/** DR's live channels, then DRTV Ekstra when DR's list does not have it. kids: a children's profile is in use. DR
+ * answers every other viewer the same, so they ask as one without a login; a children's profile asks as itself and
+ * gets the channels DR has for it (DR Ramasjang alone, none on Minisjang), and no other */
+export function fetchChannels(kids?: boolean): Promise<Channel[]> {
+    // Asked as the catalogue's pages are: the old backend gives the page's list only with that whole set
+    return getJson<RawChannelPage>(pageAddress(backend, EVENT_CHANNEL_PAGE, !!kids, true)).then(function (page) {
+        return toChannels(page, kids);
+    }, function (e: HttpError): Channel[] | Promise<Channel[]> {
+        if (e.status !== 404) {
+            throw e;
         }
-        var out: Channel[] = [];
-        for (var i = 0; i < raws.length; i++) {
-            var c = toChannel(raws[i]);
-            if (c) {
-                out.push(c);
-            }
-        }
-        return out;
+        // (DR refuses a children's profile the main channels' pages: it has no channels then)
+        return kids ? [] : getJson<RawChannelPage>(pageAddress(backend, MAIN_CHANNEL_PAGE, false)).then(function (page) {
+            return toChannels(page);
+        });
     });
+}
+
+/** The channels of a channel's page: its list of live channels, then the channel itself when the list lacks it
+ * (listed: only the list's, what DR lists a children's profile) */
+export function toChannels(page: RawChannelPage, listed?: boolean): Channel[] {
+    var raws: RawChannel[] = [];
+    var entries = page.entries || [];
+    for (var i = 0; i < entries.length; i++) {
+        var list = entries[i].list;
+        if (list && list.items && list.items.length) {
+            raws = list.items.slice();
+            break;
+        }
+    }
+    var own = page.item;
+    if (own && !listed && !raws.some(function (r) { return r.id === (own as RawChannel).id; })) {
+        raws.push(own);
+    }
+    var out: Channel[] = [];
+    for (var k = 0; k < raws.length; k++) {
+        var c = toChannel(raws[k]);
+        if (c) {
+            out.push(c);
+        }
+    }
+    return out;
 }
 
 /** Programmes per channel id starting from fromMs's hour for hours, sorted by start */
@@ -212,13 +275,17 @@ export function fetchGuide(channelId: string, nowMs: number, hours: number): Pro
     });
 }
 
+/** The new backend leaves out a programme that began before the hours asked for unless told to give it, and
+ * wants to know who asks */
 function scheduleUrl(channelIds: string[], fromMs: number, hours: number): string {
-    return API + '/schedules?channels=' + channelIds.join('%2C') + '&date=' + utcDate(fromMs) +
-        '&hour=' + new Date(fromMs).getUTCHours() + '&duration=' + hours + '&' + COMMON;
+    return backend.api + '/schedules?channels=' + channelIds.join('%2C') + '&date=' + utcDate(fromMs) +
+        '&hour=' + new Date(fromMs).getUTCHours() + '&duration=' + hours + '&' +
+        (backend.name === 'new' ? 'intersect=true&' + short(false) : short());
 }
 
 function toSchedules(blocks: RawChannelSchedules[]): { [channelId: string]: Programme[] } {
     var out: { [channelId: string]: Programme[] } = {};
+    offsets = {};
     for (var i = 0; i < blocks.length; i++) {
         var list: Programme[] = [];
         for (var j = 0; j < blocks[i].schedules.length; j++) {

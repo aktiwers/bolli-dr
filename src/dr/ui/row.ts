@@ -3,9 +3,9 @@
 // in or next to the visible part. Moving focus changes two class names and
 // one transform (the strip is its own compositing layer, no re-layout).
 
-import { getRowItems, Item, Row as RowData, withMore } from '../api/catalog.js';
+import { getRowItems, Item, Row as RowData, sameItems, withMore } from '../api/catalog.js';
 import { h, LAYOUT_WIDTH, setText, toggleClass, translate } from '../../core/dom.js';
-import { buildTile, fillImages, markTile } from './tile.js';
+import { buildTile, fillImages, markTile, tileBadge, tileProgress } from './tile.js';
 import { rowHead, theme, tileStep, TileParts } from './theme.js';
 
 export class RowView {
@@ -20,8 +20,14 @@ export class RowView {
     private loading = false;
     /** Items from fetch() waiting for put() */
     private fresh: Item[] | null = null;
+    /** The fetch on its way was asked before the viewer changed the list here: its answer is dropped */
+    private outdated = false;
     private focusIndex = 0;
+    /** The focus was put on a tile (the row gone into, or moveTo): new items keep it on that tile; else on the first */
+    private chosen = false;
     private marked = -1;
+    /** The item whose tile has a badge of the row's own (flag: the episode playing) */
+    private flagged = '';
     private active = false;
     /** Current strip scroll */
     private offset = 0;
@@ -39,14 +45,15 @@ export class RowView {
     constructor(public data: RowData, kept?: Item[]) {
         this.el = h('div', this.rowClass(false));
         this.strip = h('div', 'bd-row-strip');
+        // A layer from the start: its first move would otherwise start a transition from no transform, and while
+        // that runs the TV makes every row below a layer of its own and draws it anew (about 50 pictures decoded
+        // on the first Left or Right)
+        translate(this.strip, 0, 0);
         // The heading, or the same space left empty
-        var head = rowHead(data.kind);
         if (data.title) {
-            this.titleEl = h('div', 'bd-row-title', data.title);
-            this.titleEl.style.height = head + 'px';
-            this.el.appendChild(this.titleEl);
+            this.showTitle();
         } else {
-            this.strip.style.paddingTop = head + 'px';
+            this.strip.style.paddingTop = rowHead(data.kind) + 'px';
         }
         this.el.appendChild(this.strip);
         if (kept) {
@@ -57,6 +64,11 @@ export class RowView {
 
     get focused(): Item | null {
         return this.items[this.focusIndex] || null;
+    }
+
+    /** The focused tile's place in the row */
+    get index(): number {
+        return this.focusIndex;
     }
 
     get count(): number {
@@ -101,6 +113,9 @@ export class RowView {
 
     setActive(active: boolean): void {
         this.active = active;
+        if (active) {
+            this.chosen = true;
+        }
         this.el.className = this.rowClass(active);
         this.markFocus();
         if (active) {
@@ -120,6 +135,45 @@ export class RowView {
         this.markFocus();
         this.showImages();
         return true;
+    }
+
+    /** Moves the focus to the item with the id, if the row has it */
+    moveTo(id: string): void {
+        for (var k = 0; k < this.items.length; k++) {
+            if (this.items[k].id === id) {
+                this.chosen = true;
+                if (k !== this.focusIndex) {
+                    this.move(k - this.focusIndex);
+                }
+                return;
+            }
+        }
+    }
+
+    /** The tile of the item with the id gets a badge saying text (the episode playing), the one that had it its item's
+     * own again; false when it has it already */
+    flag(id: string, text: string): boolean {
+        var was = this.flagged;
+        if (was === id) {
+            return false;
+        }
+        this.flagged = id;
+        for (var i = 0; i < this.tiles.length; i++) {
+            var item = this.items[i];
+            if (item.id === id) {
+                tileBadge(this.tiles[i], text);
+            } else if (item.id === was) {
+                tileBadge(this.tiles[i], item.badge || '');
+            }
+        }
+        return true;
+    }
+
+    /** The tiles' bars as their items' progress is now (a list of episodes, once the user's positions are known) */
+    showProgress(): void {
+        for (var i = 0; i < this.tiles.length; i++) {
+            tileProgress(this.tiles[i], this.items[i].progress || 0);
+        }
     }
 
     /** Fetch the items again and show them if they changed (the user's own lists after watching);
@@ -143,16 +197,18 @@ export class RowView {
         this.loading = true;
         getRowItems(this.data).then(function (got) {
             self.loading = false;
-            self.fresh = got;
+            self.fresh = self.outdated ? null : got;
+            self.outdated = false;
             done();
         }, function () {
             self.loading = false;
+            self.outdated = false;
             done();
         });
     }
 
-    /** Show what fetch() got if it differs, keeping focus on the same item when it is still there; nothing goes
-     * blank meanwhile. true: the tiles changed */
+    /** Show what fetch() got if it differs, keeping focus on the same item when it is still there (a row nobody put
+     * it in keeps it on its first tile); nothing goes blank meanwhile. true: the tiles changed */
     put(): boolean {
         var got = this.fresh;
         this.fresh = null;
@@ -160,18 +216,12 @@ export class RowView {
         if (!got) {
             return false;
         }
-        // DR may complete the heading with the list ("Fordi du så: Deadline")
-        if (this.titleEl) {
-            setText(this.titleEl, this.data.title);
-        }
+        this.showTitle();
         var items = withMore(this.data, got).slice();
-        var shown = this.items;
-        if (items.length === shown.length && items.every(function (it, i) {
-            return it.id === shown[i].id && (it.progress || 0) === (shown[i].progress || 0);
-        })) {
+        if (sameItems(items, this.items)) {
             return false;
         }
-        var found = items.map(function (it) { return it.id; }).indexOf(this.focused ? this.focused.id : '');
+        var found = this.chosen ? items.map(function (it) { return it.id; }).indexOf(this.focused ? this.focused.id : '') : -1;
         var at = found >= 0 ? found : Math.max(0, Math.min(this.focusIndex, items.length - 1));
         this.clear();
         this.focusIndex = at;
@@ -191,6 +241,7 @@ export class RowView {
         this.clear();
         this.items = [];
         this.focusIndex = 0;
+        this.chosen = false;
         this.loaded = false;
         this.stale = false;
         this.fresh = null;
@@ -202,6 +253,7 @@ export class RowView {
         this.strip.innerHTML = '';
         this.tiles = [];
         this.marked = -1;
+        this.flagged = '';
         this.lefts = [];
         this.rights = [];
         this.firstShown = 0;
@@ -209,14 +261,26 @@ export class RowView {
         translate(this.strip, 0, 0);
     }
 
-    /** items as its tiles (the heading as DR completed it, "Fordi du så: Deadline") */
+    /** items as its tiles */
     private take(items: Item[]): void {
         this.items = items;
-        if (this.titleEl) {
-            setText(this.titleEl, this.data.title);
-        }
+        this.showTitle();
         this.build();
         this.loaded = true;
+    }
+
+    /** The heading as it is now: DR may complete it with the list ("Fordi du så: Deadline"), or give one to a
+     * row it sent without ("Mere om Matador"), which then takes the space left empty for it */
+    private showTitle(): void {
+        var title = this.data.title;
+        if (this.titleEl) {
+            setText(this.titleEl, title);
+        } else if (title) {
+            this.titleEl = h('div', 'bd-row-title', title);
+            this.titleEl.style.height = rowHead(this.data.kind) + 'px';
+            this.strip.style.paddingTop = '';
+            this.el.insertBefore(this.titleEl, this.el.firstChild);
+        }
     }
 
     /** Take item id's tile out (it left the user's list); focus stays on the
@@ -240,13 +304,15 @@ export class RowView {
             this.items = [];
         }
         this.focusIndex = Math.max(0, Math.min(this.focusIndex > i ? this.focusIndex - 1 : this.focusIndex, this.items.length - 1));
+        this.changedHere();
         this.refit();
         return true;
     }
 
     /** Put item's tile in at index (it joined the user's list), before a "Se
-     * alle" tile; focus stays on the same tile. false: there already, or not
-     * loaded yet (it then loads the list afresh) */
+     * alle" tile; focus stays on the same tile (on the first in a row nobody put
+     * it in). false: there already, or not loaded yet (it then loads the list
+     * afresh) */
     insert(item: Item, index: number): boolean {
         if (!this.loaded) {
             return false;
@@ -266,11 +332,19 @@ export class RowView {
         this.unmark();
         this.tiles.splice(i, 0, tile);
         this.items.splice(i, 0, item);
-        if (this.items.length > 1 && this.focusIndex >= i) {
+        if (this.chosen && this.items.length > 1 && this.focusIndex >= i) {
             this.focusIndex++;
         }
+        this.changedHere();
         this.refit();
         return true;
+    }
+
+    /** The viewer changed the list here: DR's answer waiting for put(), or on its way, is older than that and would
+     * undo it */
+    private changedHere(): void {
+        this.fresh = null;
+        this.outdated = this.loading;
     }
 
     /** Before a tile comes or goes; refit marks the focus again */
@@ -321,7 +395,8 @@ export class RowView {
     }
 
     private markFocus(): void {
-        var want = this.active ? this.focusIndex : -1;
+        // (a row made active before its tiles are there marks its tile once they are)
+        var want = this.active && this.tiles.length ? this.focusIndex : -1;
         if (want !== this.marked) {
             markTile(this.tiles, this.marked, want);
             this.marked = want;

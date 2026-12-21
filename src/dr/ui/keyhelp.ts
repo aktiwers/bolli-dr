@@ -35,7 +35,8 @@ var HERE: { [P in HelpPlace]: { title: string; lines: Line[] } } = {
         ['OK', 'pause / afspil'],
         ['← / →', 'spol 10 sek. (hurtige tryk: 30 sek.)'],
         ['↑', 'infobjælken med beskrivelsen'],
-        ['↑ igen eller ↓', 'menuen: undertekster, start forfra, programsiden'],
+        ['↑ igen', 'et afsnit: sæsonens afsnit, OK afspiller et (ellers menuen)'],
+        ['↓', 'menuen: undertekster, start forfra, programsiden'],
         ['Tilbage', 'stop']
     ] },
     live: { title: 'På Live-siden', lines: [
@@ -58,14 +59,14 @@ var HERE: { [P in HelpPlace]: { title: string; lines: Line[] } } = {
     ] },
     section: { title: 'På siden', lines: [
         ['Pilene', 'flyt mellem fliserne'],
-        ['OK', 'åbn'],
+        ['OK', 'afspil eller åbn'],
         ['LIST', 'flisen på Min liste'],
         ['0 to gange', 'fjern flisen fra Se videre / Min liste'],
         ['↑ fra øverst', 'menuen']
     ] },
     tiles: { title: 'På siden', lines: [
         ['Pilene', 'flyt mellem fliserne'],
-        ['OK', 'åbn'],
+        ['OK', 'afspil eller åbn'],
         ['LIST', 'flisen på Min liste'],
         ['0 to gange', 'fjern flisen fra Se videre / Min liste']
     ] },
@@ -98,7 +99,7 @@ var HERE: { [P in HelpPlace]: { title: string; lines: Line[] } } = {
  * so it lists the whole remote rather than one screen's keys */
 var GTV_HELP: Line[] = [
     ['Pilene og OK', 'flyt og vælg'],
-    ['Hold OK nede', 'mere om det, du står på: beskrivelse, Min liste, Se videre'],
+    ['Hold OK nede', 'mere om det, du står på: beskrivelse, programsiden, Min liste, Se videre'],
     ['↑ / ↓ i afspilleren', 'infobjælken / menuen med undertekster'],
     ['Mikrofonen i Søg', 'sig, hvad du søger efter']
 ];
@@ -197,7 +198,7 @@ export class KeyHelp {
         this.here = buildLines(text, HERE_MAX, false);
         text.appendChild(h('div', 'bd-keys-rule'));
         text.appendChild(h('div', 'bd-keys-head', 'Overalt'));
-        this.everywhere = buildLines(text, 6, false);
+        this.everywhere = buildLines(text, 5, false);
         this.colourPart = text.appendChild(h('div')) as HTMLElement;
         this.colourPart.appendChild(h('div', 'bd-keys-rule'));
         this.colourTitle = this.colourPart.appendChild(h('div', 'bd-keys-head')) as HTMLElement;
@@ -224,7 +225,7 @@ export class KeyHelp {
         var here = HERE[place];
         setText(this.hereTitle, gtv ? 'Fjernbetjeningen' : here.title);
         setLines(this.here, gtv ? GTV_HELP.filter(function (l) { return l[0] !== 'Mikrofonen i Søg' || canListen(); }) : here.lines);
-        setLines(this.everywhere, gtv ? EVERYWHERE_GTV : lgEverywhere(here.lines, channels));
+        setLines(this.everywhere, gtv ? EVERYWHERE_GTV : lgEverywhere(channels));
         setText(this.hint, gtv ? 'Tilbage eller OK: luk' : 'GUIDE eller Tilbage: luk');
         // Google TV's remote has no colour keys
         this.colourPart.style.display = gtv ? 'none' : '';
@@ -312,24 +313,15 @@ function drawWheel(): HTMLElement {
     return wheel;
 }
 
-/** LG's keys that work everywhere; LIST and 0 are ringed on the drawing, so they are listed here when the screen's
- * own lines do not mention them */
-function lgEverywhere(here: Line[], channels: string[]): Line[] {
-    var everywhere: Line[] = [
+/** LG's keys that work everywhere; LIST and 0 are in the lines of the screens they work on */
+function lgEverywhere(channels: string[]): Line[] {
+    return [
         channels.length ? ['1 – ' + channels.length, channels.join(', ')] : ['1 – 4', 'live-kanalerne'],
         ['5', 'Live-siden'],
         ['8 / 9', 'Dokumentar / Nyheder'],
         ['Tilbage', 'et skridt tilbage'],
         ['GUIDE', 'denne oversigt, med tasterne der hvor du er (også i afspilleren)']
     ];
-    var says = function (key: string) { return here.some(function (l) { return l[0] === key; }); };
-    var list = !says('LIST');
-    var zero = !says('0 to gange');
-    if (list || zero) {
-        everywhere.push(list && zero ? ['LIST · 0 to gange', 'flisen på Min liste · fjern den fra Se videre / Min liste'] :
-            list ? ['LIST', 'flisen på Min liste'] : ['0 to gange', 'fjern flisen fra Se videre / Min liste']);
-    }
-    return everywhere;
 }
 
 function drawKey(k: RemoteKey): HTMLElement {

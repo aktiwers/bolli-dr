@@ -20,6 +20,20 @@ import { markTile } from '../ui/tile.js';
 export interface LiveData {
     channels: Channel[];
     schedules: { [channelId: string]: Programme[] };
+    /** Why there is no channel: DR was asked and has none for this viewer (a children's profile), or its answer
+     * failed and none are known (OK asks again); not set: they are on their way */
+    empty?: 'none' | 'failed';
+}
+
+var NO_CHANNELS = {
+    none: { title: 'Ingen live-tv', text: 'DR har ingen kanaler til denne profil.' },
+    failed: { title: 'Kunne ikke hente kanalerne', text: 'Tryk OK for at prøve igen' },
+    '': { title: '', text: '' }
+};
+
+/** What a Live screen says where it has no channel to show; nothing while they are on their way */
+export function noChannels(data: LiveData): { title: string; text: string } {
+    return NO_CHANNELS[data.empty || ''];
 }
 
 /** "13:05 – 13:45  ·  40 min" while on, else "i dag kl. 20:45 – 21:30  ·  45 min" */
@@ -31,6 +45,8 @@ export function programmeWhen(p: Programme, nowMs: number): string {
 /** What the app needs from a Live screen (the channel list, or the Tv-guide) */
 export interface LiveScreen extends View {
     readonly focused: number;
+    /** On the screen (not hidden, nothing over it) */
+    readonly shown: boolean;
     setFocus(index: number): void;
     setData(data: LiveData): void;
     refresh(nowMs: number): void;
@@ -88,7 +104,7 @@ export class LiveView implements LiveScreen {
     /** Row height plus gap, as the theme draws it (measured on first scroll) */
     private pitch = 0;
     private data: LiveData = { channels: [], schedules: {} };
-    private shown = false;
+    shown = false;
     private previewTimer = 0;
     /** Each channel's programme picture, preloaded (once the screen has shown) so switching shows it at once */
     private ahead: { [channelId: string]: HTMLImageElement } = {};
@@ -124,10 +140,10 @@ export class LiveView implements LiveScreen {
 
     /** onPreview: play that channel in the preview (-1: stop); running reports whether its picture runs.
      * onProgramme: OK on a shelf tile. onMore: show a programme's full text
-     * ("MERE", the blue key) */
+     * ("MERE", the blue key). onAgain: ask for the channels again (OK after their answer failed) */
     constructor(private onPlay: (index: number) => void, private onPreview: (index: number, running?: (running: boolean) => void) => void,
                 private onProgramme: (index: number, p: Programme) => void,
-                private onMore: (index: number, p: Programme) => void) {
+                private onMore: (index: number, p: Programme) => void, private onAgain: () => void) {
         this.el = h('div', 'bd-live');
         setShown(this.el, false);
         this.list = h('div', 'bd-live-list');
@@ -193,10 +209,7 @@ export class LiveView implements LiveScreen {
         this.markFocus();
         this.scrollTo(next);
         this.updatePreview(Date.now());
-        // Filled once focus rests on a channel, not on every key press
-        setShown(this.shelf, false);
-        this.shelfReady = false;
-        this.showMore(false);
+        this.hideShelf();
         this.previewSoon();
     }
 
@@ -256,6 +269,14 @@ export class LiveView implements LiveScreen {
         this.previewSoon();
     }
 
+    retry(): boolean {
+        if (this.data.empty !== 'failed') {
+            return false;
+        }
+        this.onAgain();
+        return true;
+    }
+
     hide(): void {
         setShown(this.el, false);
         this.shown = false;
@@ -310,7 +331,10 @@ export class LiveView implements LiveScreen {
                 this.setFocus(this.focus - 1);
                 return true;
             case KEY.DOWN:
-                this.setFocus(this.focus + 1);
+                // (on the last channel nothing moves: its preview and shelf stay as they are)
+                if (this.focus < this.rows.length - 1) {
+                    this.setFocus(this.focus + 1);
+                }
                 return true;
             case KEY.OK:
                 if (this.rows.length) {
@@ -353,6 +377,21 @@ export class LiveView implements LiveScreen {
         }
         this.focus = Math.min(this.focus, Math.max(0, this.rows.length - 1));
         this.markFocus();
+        if (!this.rows.length) {
+            // No channel (a children's profile DR lists none for): nothing of the channels before stays
+            if (this.zone !== 'list') {
+                this.setZone('list');
+            }
+            this.hideShelf();
+            this.updatePreview(Date.now());
+        }
+    }
+
+    /** The focused channel's programmes put away: filled once the focus rests on a channel, not on every key press */
+    private hideShelf(): void {
+        setShown(this.shelf, false);
+        this.shelfReady = false;
+        this.showMore(false);
     }
 
     private markFocus(): void {
@@ -650,6 +689,11 @@ export class LiveView implements LiveScreen {
     private updatePreview(nowMs: number): void {
         var c = this.data.channels[this.focus];
         if (!c) {
+            var none = noChannels(this.data);
+            setSrc(this.preview, '');
+            setText(this.previewTitle, none.title);
+            setText(this.previewTime, '');
+            setText(this.previewText, none.text);
             return;
         }
         var nn = nowAndNext(this.data.schedules[c.id], nowMs);

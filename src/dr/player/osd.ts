@@ -4,13 +4,22 @@
 // description when the user opened the bar (not when it appears by itself on a
 // channel change or seek), a line for what comes next or the keys (led by the
 // playing quality, e.g. "1080p · 50 fps"), and a message line for problems. It
-// hides after a few seconds unless the player wants it to stay.
+// hides after a few seconds unless the player wants it to stay. Hidden while the
+// player shows, it is put away below the screen and kept drawn on a layer of its
+// own (bolli.css osd--kept, osd--away), so a key that shows it again draws
+// nothing anew; only when the player closes or goes to a preview is it hidden
+// (display none: close) and its layer let go. The players write to it only while
+// it shows, so the kept layer is not drawn anew while it is away. Above it the
+// on-demand player can show the season's episodes (shelf), in the description's
+// stead.
 
-import { h, setSrc, setText } from '../core/dom.js';
+import { h, setSrc, setText, toggleClass } from '../../core/dom.js';
 
 var SHOW_MS = 5000;
 
 export class PlayerOsd {
+    /** Where the player puts the season's episodes (shown with showShelf) */
+    shelf: HTMLElement;
     private el: HTMLElement;
     private logo: HTMLImageElement;
     private label: HTMLElement;
@@ -23,16 +32,23 @@ export class PlayerOsd {
     private lineText: HTMLElement;
     private message: HTMLElement;
     private timer = 0;
+    /** Shown in its place; false: put away, or hidden */
+    private on = false;
+    /** Laid out and kept drawn (osd--kept: shown, or put away); false: hidden, not shown since the player closed */
+    private kept = false;
     /** The fill's scale as last written */
     private filled = '';
     /** The description was requested for this showing of the bar */
     private withText = false;
     /** Whether the description element is shown (as last set) */
     private textShown = true;
+    /** The bar's time up: a look again (stay) or put away */
+    private later: () => void;
 
     /** stay: asked when the time is up (true keeps the bar); onHide: called when it hides */
     constructor(root: HTMLElement, private stay: () => boolean, private onHide?: () => void) {
         this.el = h('div', 'osd');
+        this.shelf = h('div', 'osd-shelf');
         var head = h('div', 'osd-head');
         this.logo = h('img', 'osd-logo') as HTMLImageElement;
         this.label = h('div', 'osd-channel');
@@ -55,6 +71,7 @@ export class PlayerOsd {
         line.appendChild(this.quality);
         line.appendChild(this.lineText);
         this.message = h('div', 'osd-message');
+        this.el.appendChild(this.shelf);
         this.el.appendChild(head);
         this.el.appendChild(this.title);
         this.el.appendChild(timeLine);
@@ -62,10 +79,18 @@ export class PlayerOsd {
         this.el.appendChild(line);
         this.el.appendChild(this.message);
         root.appendChild(this.el);
+        var self = this;
+        this.later = function () {
+            if (self.stay()) {
+                self.timer = setTimeout(self.later, SHOW_MS) as unknown as number;
+            } else {
+                self.hide();
+            }
+        };
     }
 
     get shown(): boolean {
-        return this.el.style.display === 'block';
+        return this.on;
     }
 
     /** Shown at the user's request (with the description) */
@@ -78,30 +103,49 @@ export class PlayerOsd {
     show(withText?: boolean): void {
         this.withText = this.withText || !!withText;
         this.showText();
-        if (!this.shown) {
-            this.el.style.display = 'block';
+        if (!this.on) {
+            this.on = true;
+            // (put away: back in its place with nothing drawn anew; else laid out and drawn once, then kept)
+            if (this.kept) {
+                toggleClass(this.el, 'osd--away', false);
+            } else {
+                this.kept = true;
+                toggleClass(this.el, 'osd--kept', true);
+            }
         }
         clearTimeout(this.timer);
-        var self = this;
-        var later = function () {
-            if (self.stay()) {
-                self.timer = setTimeout(later, SHOW_MS) as unknown as number;
-            } else {
-                self.hide();
-            }
-        };
-        this.timer = setTimeout(later, SHOW_MS) as unknown as number;
+        this.timer = setTimeout(this.later, SHOW_MS) as unknown as number;
     }
 
+    /** Out of sight: put away below the screen, kept drawn (until the player closes: close) */
     hide(): void {
         clearTimeout(this.timer);
         this.withText = false;
-        if (this.shown) {
-            this.el.style.display = 'none';
+        if (this.on) {
+            this.on = false;
+            toggleClass(this.el, 'osd--away', true);
+            // (put away as it shows next, without the description asked for: nothing then to lay out and draw anew)
+            this.showText();
             if (this.onHide) {
                 this.onHide();
             }
         }
+    }
+
+    /** The player closed or went to a preview: hidden with nothing kept drawn (display none, its layer let go), laid
+     * out anew when it shows next */
+    close(): void {
+        this.hide();
+        if (this.kept) {
+            this.kept = false;
+            toggleClass(this.el, 'osd--away', false);
+            toggleClass(this.el, 'osd--kept', false);
+        }
+    }
+
+    /** The shelf shown above the bar, on a darker shade and without the description, or not */
+    showShelf(on: boolean): void {
+        toggleClass(this.el, 'osd--shelf', on);
     }
 
     /** logo '' hides the logo */

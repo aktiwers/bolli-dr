@@ -1,8 +1,11 @@
 // Line icons, 24 x 24, drawn in the text colour (CSS: .bd-icon): the remote
-// in GUIDE's panel and Søg's microphone key.
+// in GUIDE's panel, Søg's microphone key, a toast's mark and the Min liste
+// button's plus or check.
 
 var PATHS: { [name: string]: string } = {
     power: '<path d="M12 3v8"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/>',
+    check: '<path d="M4.5 12.5l5 5L19.5 7"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
     back: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
     quick: '<path d="M8 5h8M8 9.5h8M8 14h8M8 18.5h8"/>',
     volume: '<path d="M4 18L20 6v12z"/>',

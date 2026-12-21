@@ -6,7 +6,7 @@
 import { getListPage, Item, LIST_SIZE, prefetchSoon, Row } from '../api/catalog.js';
 import { h, LAYOUT_WIDTH, setClass, setShown, translate } from '../../core/dom.js';
 import { KEY } from '../../core/keys.js';
-import { holdKey, ListChange, listKey, removeKey } from '../ui/actions.js';
+import { holdKey, ListChange, listKey, openPage, removeKey } from '../ui/actions.js';
 import { View } from '../../core/view.js';
 import { buildTile, fillImages, markTile } from '../ui/tile.js';
 import { theme, tilePitch, tileStep, TileParts } from '../ui/theme.js';
@@ -36,7 +36,7 @@ export class GridView implements View {
     /** Destroyed (Back): late replies are ignored */
     private dead = false;
 
-    constructor(private row: Row, private open: (item: Item) => void) {
+    constructor(private row: Row, private open: (item: Item, row?: Row) => void) {
         var m = theme().metrics;
         this.step = tileStep(row.kind);
         this.cols = Math.max(1, Math.floor((LAYOUT_WIDTH - 2 * m.pad + m.gap) / this.step));
@@ -97,15 +97,16 @@ export class GridView implements View {
                 break;
             case KEY.OK:
                 if (this.items[this.focus]) {
-                    this.open(this.items[this.focus]);
+                    this.open(this.items[this.focus], this.row);
                 }
                 return true;
             case KEY.NUM_0:
                 return removeKey(this.items[this.focus] || null, this.row);
             case KEY.LIST:
                 return listKey(this.items[this.focus] || null);
+            case KEY.BLUE:
             case KEY.HOLD:
-                return holdKey(this.items[this.focus] || null, this.row, this.open);
+                return holdKey(this.items[this.focus] || null, this.row, openPage);
             default:
                 return false;
         }
@@ -126,13 +127,14 @@ export class GridView implements View {
         while (index < this.items.length && this.items[index].id !== change.item.id) {
             index++;
         }
-        if (change.index < 0 ? !this.tiles[index] : !!this.tiles[index]) {
+        // (on it at a place DR's list does not show yet: it comes with DR's pages)
+        if (change.on ? change.index < 0 || !!this.tiles[index] : !this.tiles[index]) {
             return;
         }
         // Unmarked first; update() marks the focus again
         markTile(this.tiles, this.marked, -1);
         this.marked = -1;
-        if (change.index < 0) {
+        if (!change.on) {
             this.content.removeChild(this.tiles[index].el);
             this.tiles.splice(index, 1);
             this.items.splice(index, 1);
@@ -178,8 +180,10 @@ export class GridView implements View {
         getListPage(this.row, this.page + 1).then(function (items) {
             self.loading = false;
             self.page++;
-            // Known size (DR's lists), or a short page (the user's own lists)
-            self.done = !items.length || (self.row.size ? self.items.length + items.length >= self.row.size : items.length < LIST_SIZE);
+            // The user's own lists say whether a page follows; else by the known size (DR's lists) or a short page
+            var more = self.row.more;
+            self.done = !items.length || (more !== undefined ? !more :
+                self.row.size ? self.items.length + items.length >= self.row.size : items.length < LIST_SIZE);
             if (!self.dead) {
                 self.add(items);
             }
@@ -229,6 +233,6 @@ export class GridView implements View {
         if (row >= this.gridRow(this.items.length - 1) - PAGE_AHEAD_ROWS) {
             this.loadMore();
         }
-        prefetchSoon(this.items[this.focus] || null);
+        prefetchSoon(this.items[this.focus] || null, this.row);
     }
 }

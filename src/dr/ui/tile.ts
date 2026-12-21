@@ -26,6 +26,9 @@ function defaultTile(item: Item, kind: RowKind): TileParts {
     el.appendChild(frame);
     var img = h('img', 'bd-tile-img bd-fade') as HTMLImageElement;
     frame.appendChild(img);
+    if (item.badge) {
+        frame.appendChild(h('div', 'bd-tile-badge', item.badge));
+    }
     if (item.list) {
         // "Se alle": the row's first image, dimmed, with the label over it
         var label = h('div', 'bd-tile-more');
@@ -40,15 +43,65 @@ function defaultTile(item: Item, kind: RowKind): TileParts {
         title.style.height = title.style.lineHeight = tileUnder(kind) + 'px';
         el.appendChild(title);
     }
+    var tile = { el: el, img: img };
     if (item.progress) {
-        // "Se videre": how far it is watched
-        var bar = h('div', 'bd-tile-progress');
-        var fill = h('div', 'bd-tile-progress-fill');
-        fill.style.width = Math.round(item.progress * 100) + '%';
-        bar.appendChild(fill);
+        tileProgress(tile, item.progress);
+    }
+    return tile;
+}
+
+/** The bar for how far a tile's item is watched ("Se videre", a list of episodes), along the bottom of its
+ * picture: drawn, changed, or taken away at 0 */
+export function tileProgress(tile: TileParts, progress: number): void {
+    var frame = tile.img && tile.img.parentNode as HTMLElement | null;
+    if (!frame) {
+        return;
+    }
+    // (the bar is the last thing on the picture)
+    var bar = frame.lastChild as HTMLElement;
+    var there = bar.className === 'bd-tile-progress';
+    if (!progress) {
+        if (there) {
+            frame.removeChild(bar);
+        }
+        return;
+    }
+    if (!there) {
+        bar = h('div', 'bd-tile-progress');
+        bar.appendChild(h('div', 'bd-tile-progress-fill'));
         frame.appendChild(bar);
     }
-    return { el: el, img: img };
+    // (a title only just begun still shows a sliver; written only when it changes)
+    var fill = bar.firstChild as HTMLElement;
+    var width = Math.max(2, Math.round(progress * 100)) + '%';
+    if (fill.style.width !== width) {
+        fill.style.width = width;
+    }
+}
+
+/** The badge on a tile's picture: drawn, changed, or taken away when text is '' */
+export function tileBadge(tile: TileParts, text: string): void {
+    var img = tile.img;
+    var frame = img && img.parentNode as HTMLElement | null;
+    if (!img || !frame) {
+        return;
+    }
+    // (the badge comes right after the picture)
+    var badge = img.nextSibling as HTMLElement | null;
+    var there = !!badge && badge.className === 'bd-tile-badge';
+    if (!text) {
+        if (there) {
+            frame.removeChild(badge as HTMLElement);
+        }
+        return;
+    }
+    if (!there) {
+        badge = h('div', 'bd-tile-badge');
+        frame.insertBefore(badge, img.nextSibling);
+    }
+    if ((badge as HTMLElement).textContent !== text) {
+        (badge as HTMLElement).textContent = text;
+    }
 }
 
 export function buildTile(item: Item, kind: RowKind): TileParts {
@@ -78,6 +131,29 @@ export function markTile(tiles: TileParts[], from: number, to: number): void {
     if (tiles[to]) {
         toggleClass(tiles[to].el, 'bd-tile--focused', true);
     }
+}
+
+/** A picture that failed (DR's image server, the line) is asked once more this long after */
+var PICTURE_RETRY_MS = 3000;
+
+/** Pictures that fail are asked once more after PICTURE_RETRY_MS, where their element still shows the same one; a
+ * second failure leaves it (a picture DR lacks stays missing). One listener for the page: an error does not bubble,
+ * so it is caught on its way down */
+export function retryPictures(root: Document): void {
+    root.addEventListener('error', function (e: Event) {
+        var img = e.target as HTMLImageElement;
+        var src = img && img.tagName === 'IMG' ? img.getAttribute('src') : null;
+        if (!src || img.getAttribute('data-retried') === src) {
+            return;
+        }
+        img.setAttribute('data-retried', src);
+        setTimeout(function () {
+            if (img.getAttribute('src') === src) {
+                img.removeAttribute('src');
+                img.setAttribute('src', src as string);
+            }
+        }, PICTURE_RETRY_MS);
+    }, true);
 }
 
 /** Request the images of tiles from..to-1 that have none yet. Off screen

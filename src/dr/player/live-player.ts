@@ -8,16 +8,18 @@
 // picture is reloaded at the live edge; a second freeze tries the next stream.
 
 import { Channel, logoUrl, nextLine, nowAndNext, onAir, Programme, timeRange } from '../api/dr.js';
+import { refusal } from '../api/geo.js';
 import { KEY, KeyHandler } from '../../core/keys.js';
 import { onNetwork } from '../../core/network.js';
 import { noteStall, noteZap } from '../../core/perf.js';
 import { progress } from '../../core/time.js';
-import { toast } from '../../ui/toast.js';
+import { toast } from '../ui/toast.js';
+import { play } from './play.js';
 import { Access, accessFor, accessGroup, chosenLast, qualityHeight, subtitleGroup, Subtitles, subtitlesFor, wishAccess,
     wishedAccess, wishedSubtitles, wishSubtitles } from './choices.js';
 import { bestStream, streamAddress } from '../../player/hls.js';
 import { MenuEntry, PlayerMenu } from '../../player/menu.js';
-import { PlayerOsd } from '../../player/osd.js';
+import { PlayerOsd } from './osd.js';
 import { placeVideo, Rect, releaseVideo, unloadVideo, watchStill } from '../../player/video.js';
 
 type Variant = 'standard' | 'subtitles' | 'syn';
@@ -90,8 +92,11 @@ export class LivePlayer implements KeyHandler {
             self.osd.setMessage('');
             self.running = true;
             self.tellRunning(true);
-            // The new picture's quality (nothing showed while it loaded)
-            self.osd.setQuality(video.videoHeight, self.frameRate);
+            // The new picture's quality (nothing showed while it loaded); put away, the bar is not drawn anew for it
+            // (it is filled as it shows)
+            if (self.osd.shown) {
+                self.osd.setQuality(video.videoHeight, self.frameRate);
+            }
         });
         video.addEventListener('error', function () {
             if (self.mode !== 'off' && self.video.getAttribute('src')) {
@@ -126,7 +131,7 @@ export class LivePlayer implements KeyHandler {
         this.mode = 'preview';
         this.onRunning = running || null;
         this.menu.close();
-        this.osd.hide();
+        this.osd.close();
         placeVideo(this.video, rect);
         this.tune(index);
         if (this.running) {
@@ -145,7 +150,7 @@ export class LivePlayer implements KeyHandler {
         // A zap left unfinished is not measured
         this.zapStart = 0;
         this.menu.close();
-        this.osd.hide();
+        this.osd.close();
         if (had) {
             releaseVideo(this.video);
         }
@@ -289,7 +294,7 @@ export class LivePlayer implements KeyHandler {
         this.variant = variantFor(c);
         var key = c.id + ' ' + this.variant;
         if (key === this.tuned) {
-            this.video.play();
+            play(this.video);
             return true;
         }
         this.tuned = key;
@@ -348,12 +353,14 @@ export class LivePlayer implements KeyHandler {
         this.running = false;
         this.url = url;
         this.frameRate = frameRate || 0;
-        this.osd.setQuality(0, 0);
+        if (this.osd.shown) {
+            this.osd.setQuality(0, 0);
+        }
         var video = this.video;
         // (webOS TV 1.x-2.x's old engine: over http where the stream's domain answers only so)
         video.src = streamAddress(url);
         video.load();
-        video.play();
+        play(video);
     }
 
     /** The stream failed (or stalled again): the next of the channel's
@@ -397,6 +404,13 @@ export class LivePlayer implements KeyHandler {
         this.gaveUp = true;
         this.osd.setMessage('Kanalen kan ikke afspilles lige nu');
         this.showOsd();
+        // Abroad: DR's words (the same for every channel), once DR says where it places the viewer
+        var self = this;
+        refusal().then(function (words) {
+            if (words && self.gaveUp) {
+                self.osd.setMessage(words);
+            }
+        });
         return 'gave up';
     }
 

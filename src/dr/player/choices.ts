@@ -5,6 +5,7 @@
 // checks the option that actually plays, and leaves the wish unchanged for the
 // other player. The labels are DR's own.
 
+import { android } from '../../core/platform.js';
 import { load, save } from '../../core/store.js';
 import { MenuEntry } from '../../player/menu.js';
 
@@ -14,9 +15,10 @@ export type Subtitles = 'off' | 'foreign' | 'all';
  * tegnsprog, or syn: DR1syn/DR2syn's mix on live (the subtitles read aloud
  * where foreign languages are spoken, synstolkning on Danish programmes) */
 export type Access = 'off' | 'spoken' | 'described' | 'signed' | 'syn';
-/** auto: the best DR has up to 1080p, a step lower while the network cannot
- * keep up (on demand); else at most that picture height */
-export type Quality = 'auto' | '1080' | '720' | '540';
+/** auto: the best DR has (4K where this device plays it, else up to 1080p), a
+ * step lower while the network cannot keep up and back up once it can (on
+ * demand); else at most that picture height */
+export type Quality = 'auto' | '2160' | '1080' | '720' | '540';
 
 export var SUBTITLE_LABELS: { [choice: string]: string } = { off: 'Fra', foreign: 'Kun fremmedsprog', all: 'Alle (dansk)' };
 export var ACCESS_LABELS: { [choice: string]: string } = {
@@ -57,9 +59,24 @@ export function wishQuality(choice: Quality): void {
     save('quality', choice);
 }
 
-/** The highest picture height the wished quality plays */
+/** DR's 4K is HEVC through Media Source: for a screen with more than 1080 lines whose browser decodes it (the
+ * first time it is asked; not on Android, where it is untried) */
+var uhd: boolean | undefined;
+
+/** This device plays DR's 4K */
+export function playsUhd(): boolean {
+    if (uhd === undefined) {
+        uhd = typeof MediaSource !== 'undefined' && typeof screen !== 'undefined' && !android() &&
+            screen.height * (window.devicePixelRatio || 1) > 1080 &&
+            MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L150.90"');
+    }
+    return uhd;
+}
+
+/** The highest picture height the wished quality plays here */
 export function qualityHeight(): number {
-    return wishes.quality === 'auto' ? 1080 : +wishes.quality;
+    var wished = wishes.quality === 'auto' ? 2160 : +wishes.quality;
+    return wished > 1080 && !playsUhd() ? 1080 : wished;
 }
 
 /** Which of the two was chosen last: it wins where a player cannot do both

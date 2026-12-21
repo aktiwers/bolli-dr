@@ -3,7 +3,7 @@
 // native player starts adaptive streams at the lowest variant (640x360) and
 // climbs slowly; playing the chosen variant's media playlist directly gives
 // that quality from the first frame (live, DR's live archive). The on-demand
-// engine (vod-engine.ts) parses the same masters.
+// engine (dr/player/vod-engine.ts) parses the same masters.
 
 import { getText, HttpError, NO_ANSWER } from '../core/http.js';
 import { oldEngine } from '../core/platform.js';

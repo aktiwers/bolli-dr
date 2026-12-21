@@ -5,20 +5,17 @@
 // opens all titles starting with it. DR is asked once typing pauses; a late
 // answer for an older text is ignored.
 
-import { Item, letterRows, LIST_SIZE, makeItem, prefetchSoon, Row, sameIds, search, SearchResult, searchKept, staticRow } from '../api/catalog.js';
+import { Item, letterRows, LIST_SIZE, makeItem, prefetchSoon, Row, sameItems, search, SearchResult, staticRow } from '../api/catalog.js';
 import { h, setClass, setShown, setText, translate } from '../../core/dom.js';
 import { digit, KEY } from '../../core/keys.js';
 import { canListen, listen } from '../../core/platform.js';
 import { View } from '../../core/view.js';
-import { toast } from '../../ui/toast.js';
-import { holdKey, listKey } from '../ui/actions.js';
+import { toast } from '../ui/toast.js';
+import { holdKey, listKey, openPage } from '../ui/actions.js';
 import { icon } from '../ui/icons.js';
 import { RowView } from '../ui/row.js';
 import { rowPitch, theme } from '../ui/theme.js';
 
-/** Search delay after the last key. Moving to the next key takes longer, so each letter is searched; a cached
- * term shows at once */
-var SEARCH_MS = 150;
 /** DR searches from two characters on */
 var MIN_CHARS = 2;
 var SPACE = 'Mellemrum';
@@ -194,8 +191,9 @@ export class SearchView implements View {
                 return true;
             case KEY.LIST:
                 return listKey((this.row as RowView).focused);
+            case KEY.BLUE:
             case KEY.HOLD:
-                return holdKey((this.row as RowView).focused, null, this.open);
+                return holdKey((this.row as RowView).focused, null, openPage);
             default:
                 return false;
         }
@@ -256,10 +254,11 @@ export class SearchView implements View {
             }
             return;
         }
+        // Each letter is searched as soon as its key is handled: moving to the next key takes longer than DR's answer
         var self = this;
         this.timer = setTimeout(function () {
             self.ask(term);
-        }, searchKept(term) ? 0 : SEARCH_MS) as unknown as number;
+        }, 0) as unknown as number;
     }
 
     private renderQuery(): void {
@@ -310,7 +309,7 @@ export class SearchView implements View {
         // The same as shown (the same titles in each row): kept as they are (no flash, the focus stays)
         var shown = this.rows;
         if (shown.length === data.length && data.every(function (d, i) {
-            return shown[i].data.id === d.id && sameIds(shown[i].items, d.items || []);
+            return shown[i].data.id === d.id && sameItems(shown[i].items, d.items || []);
         })) {
             return;
         }

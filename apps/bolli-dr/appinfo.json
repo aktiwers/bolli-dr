@@ -1,6 +1,6 @@
 {
     "id": "org.bolli.dr",
-    "version": "0.9.84",
+    "version": "0.9.88",
     "vendor": "bolli",
     "type": "web",
     "main": "index.html",

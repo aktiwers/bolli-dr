@@ -1,6 +1,6 @@
 {
   "name": "bolli-dr",
-  "version": "0.9.84",
+  "version": "0.9.88",
   "private": true,
   "description": "A fast DR app for LG webOS TVs, Android TV and Google TV",
   "license": "GPL-3.0-only",
